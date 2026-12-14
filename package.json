@@ -1,0 +1,20 @@
+{
+  "name": "image-downloader",
+  "version": "1.2.2",
+  "description": "批量捕获并下载网页图片的 Tampermonkey 用户脚本",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite build --watch",
+    "build": "vite build",
+    "build:image": "npm run build --",
+    "test": "node --test",
+    "test:image": "npm test --"
+  },
+  "devDependencies": {
+    "vite": "^5.4.21"
+  },
+  "dependencies": {
+    "gifenc": "^1.0.3"
+  }
+}
