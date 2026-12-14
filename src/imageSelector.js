@@ -1,4 +1,4 @@
-import { ResourceSelector } from '@/shared/resourceSelector.js';
+import { ResourceSelector } from './resourceSelector.js';
 import { getImageDedupKey } from './imageUrl.js';
 
 function getFileName(url) {

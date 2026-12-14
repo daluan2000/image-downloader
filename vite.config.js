@@ -1,10 +1,8 @@
 import { defineConfig } from 'vite';
-import { resolve } from 'node:path';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
-const sourceDir = fileURLToPath(new URL('./src', import.meta.url));
-const entry = resolve(sourceDir, 'scripts/imageDownloader/main.js');
+const entry = fileURLToPath(new URL('./src/main.js', import.meta.url));
 
 function getBuildPrefix() {
   const configuredPrefix = String(process.env.BUILD_PREFIX || '').trim();
@@ -61,11 +59,6 @@ function userscriptHeader() {
 
 export default defineConfig({
   plugins: [readableRawCss(), userscriptHeader()],
-  resolve: {
-    alias: {
-      '@': sourceDir,
-    },
-  },
   build: {
     // 保留已有构建产物。监听期间重建时覆盖本次监听的产物。
     emptyOutDir: false,

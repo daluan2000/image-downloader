@@ -101,7 +101,7 @@
 | `imageSizeFilter.js` | 图片尺寸筛选逻辑 |
 | `panel.js`、`styles.css` | 操作面板与样式 |
 
-图片脚本源码位于 `src/scripts/imageDownloader/`，通用配置、存储、日志和界面工具位于 `src/shared/`。
+源码和样式位于 `src/`，测试位于 `src/tests/`。
 
 ### 构建与测试
 
@@ -135,7 +135,7 @@ BUILD_PREFIX=my01 npm run build
 
 ### 添加原图增强规则
 
-在 `src/scripts/imageDownloader/imageEnhancers.js` 中注册规则：
+在 `src/imageEnhancers.js` 中注册规则：
 
 ```javascript
 registerEnhancer({
@@ -157,4 +157,4 @@ registerEnhancer({
 | `enhance` | `function` | 接收原 URL 并返回增强后的 URL |
 | `priority` | `number` | 可选优先级，数值越大优先级越高 |
 
-共享模块依赖 Tampermonkey 的 `GM_*` API；样式需要在脚本中导入并注入。
+存储和下载模块使用 Tampermonkey 的 `GM_*` API，入口负责注入界面样式。

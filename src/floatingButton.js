@@ -1,5 +1,5 @@
-import { createElement } from '@/shared/dom.js';
-import { enableDraggable } from '@/shared/draggable.js';
+import { createElement } from './dom.js';
+import { enableDraggable } from './draggable.js';
 
 const DEFAULT_RIGHT_PX = 30;
 const DEFAULT_BOTTOM_PX = 30;

@@ -1,6 +1,6 @@
-import { createElement } from '@/shared/dom.js';
-import { enableDraggable } from '@/shared/draggable.js';
-import { enableResizable } from '@/shared/resizable.js';
+import { createElement } from './dom.js';
+import { enableDraggable } from './draggable.js';
+import { enableResizable } from './resizable.js';
 import { hidePanel } from './floatingButton.js';
 
 /**
