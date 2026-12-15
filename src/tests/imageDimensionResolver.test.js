@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { ImageDimensionResolver } from '../imageDimensionResolver.js';
+import { ImageDimensionResolver } from '../images/imageDimensionResolver.js';
 
 async function flushPromises() {
   await new Promise((resolve) => setImmediate(resolve));

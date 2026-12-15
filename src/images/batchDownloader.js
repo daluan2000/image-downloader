@@ -3,7 +3,7 @@
  * 支持批量下载图片文件
  */
 import { GIFEncoder, quantize, applyPalette } from 'gifenc';
-import { logger } from './logger.js';
+import { logger } from '../runtime/logger.js';
 
 export class BatchDownloader {
   /**

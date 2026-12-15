@@ -2,7 +2,7 @@
  * 图片增强器模块
  * 定义各网站特定的图片 URL 处理规则
  */
-import { logger } from './logger.js';
+import { logger } from '../runtime/logger.js';
 
 /**
  * 图片增强规则接口

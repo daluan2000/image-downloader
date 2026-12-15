@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { AutoCaptureController } from '../autoCapture.js';
+import { AutoCaptureController } from '../images/autoCapture.js';
 
 function installBrowserFakes() {
   let nextTimerId = 1;

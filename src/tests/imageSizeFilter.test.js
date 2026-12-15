@@ -8,7 +8,7 @@ import {
   isSizeFilterActive,
   normalizeStoredSizeFilter,
   validateSizeFilter,
-} from '../imageSizeFilter.js';
+} from '../images/imageSizeFilter.js';
 
 const images = [
   { src: 'small', width: 100, height: 80 },

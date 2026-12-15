@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import {
   ImageCollection,
   sortImagesByDomPath,
-} from '../imageCollection.js';
+} from '../images/imageCollection.js';
 
 const galleryPath = (index) => [
   'html:nth-of-type(1)',

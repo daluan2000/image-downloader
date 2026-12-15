@@ -1,5 +1,5 @@
 import { ResourceSelector } from './resourceSelector.js';
-import { getImageDedupKey } from './imageUrl.js';
+import { getImageDedupKey } from '../images/imageUrl.js';
 
 function getFileName(url) {
   if (!url) return '未命名';

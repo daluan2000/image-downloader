@@ -1,7 +1,7 @@
-import { addStyle } from './dom.js';
-import { config } from './config.js';
-import { logger } from './logger.js';
-import { getItem, setItem } from './storage.js';
+import { addStyle } from './ui/dom.js';
+import { config } from './runtime/config.js';
+import { logger } from './runtime/logger.js';
+import { getItem, setItem } from './runtime/storage.js';
 
 function isTopWindow() {
   try {
@@ -30,23 +30,23 @@ export const USERSCRIPT_HEADER = `// @name         Image Downloader
 // @grant        GM_download`;
 
 // 注入样式
-import styles from './styles.css?raw';
+import styles from './ui/styles.css?raw';
 if (isTopWindow()) {
   addStyle(styles);
 }
 
 // 加载各个模块
-import { initFloatingButton, showPanel, hidePanel, togglePanel } from './floatingButton.js';
-import { ImageCapture } from './imageCapture.js';
-import { ImageSelector } from './imageSelector.js';
-import { PageImageSelector } from './pageImageSelector.js';
-import { getImageDedupKey } from './imageUrl.js';
-import { BatchDownloader } from './batchDownloader.js';
-import { createPanel } from './panel.js';
-import { getActiveEnhancerName, getEnhancerDisplayName } from './imageEnhancers.js';
-import { ImageCollection } from './imageCollection.js';
-import { AutoCaptureController } from './autoCapture.js';
-import { ImageDimensionResolver } from './imageDimensionResolver.js';
+import { initFloatingButton, showPanel, hidePanel, togglePanel } from './ui/floatingButton.js';
+import { ImageCapture } from './images/imageCapture.js';
+import { ImageSelector } from './ui/imageSelector.js';
+import { PageImageSelector } from './ui/pageImageSelector.js';
+import { getImageDedupKey } from './images/imageUrl.js';
+import { BatchDownloader } from './images/batchDownloader.js';
+import { createPanel } from './ui/panel.js';
+import { getActiveEnhancerName, getEnhancerDisplayName } from './images/imageEnhancers.js';
+import { ImageCollection } from './images/imageCollection.js';
+import { AutoCaptureController } from './images/autoCapture.js';
+import { ImageDimensionResolver } from './images/imageDimensionResolver.js';
 import {
   DEFAULT_SIZE_FILTER,
   filterImagesBySize,
@@ -54,7 +54,7 @@ import {
   isSizeFilterActive,
   normalizeStoredSizeFilter,
   validateSizeFilter,
-} from './imageSizeFilter.js';
+} from './images/imageSizeFilter.js';
 
 const SHORTCUT_KEY = 'i'; // 默认使用 Ctrl+Shift+I 触发
 const DOWNLOADED_HISTORY_KEY =

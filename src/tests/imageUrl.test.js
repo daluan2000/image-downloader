@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import {
   getImageDedupKey,
   normalizeCapturedImageUrl,
-} from '../imageUrl.js';
+} from '../images/imageUrl.js';
 
 test('protocol-relative image URLs normalize to absolute URLs', () => {
   assert.equal(

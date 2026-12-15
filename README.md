@@ -92,16 +92,11 @@
 
 | 文件 | 说明 |
 |------|------|
-| `main.js` | 用户脚本入口、Tampermonkey 元数据与功能初始化 |
-| `imageCapture.js` | 捕获页面图片并生成 DOM Path |
-| `imageCollection.js` | 管理图片集合、更新和排序 |
-| `autoCapture.js` | 监听页面滚动与内容变化，调度自动扫描 |
-| `imageDimensionResolver.js` | 补全图片原始尺寸 |
-| `imageEnhancers.js` | 网站原图增强规则 |
-| `imageSizeFilter.js` | 图片尺寸筛选逻辑 |
-| `panel.js`、`styles.css` | 操作面板与样式 |
-
-源码和样式位于 `src/`，测试位于 `src/tests/`。
+| `src/main.js` | 用户脚本入口、Tampermonkey 元数据与功能初始化 |
+| `src/images/` | 图片捕获与自动扫描、集合与排序、尺寸识别与筛选、原图增强、批量下载与格式转换 |
+| `src/ui/` | 悬浮按钮、操作面板、网页选图、拖动与缩放、界面样式 |
+| `src/runtime/` | 配置、日志与存储 |
+| `src/tests/` | 图片处理模块的测试 |
 
 ### 构建与测试
 
@@ -135,7 +130,7 @@ BUILD_PREFIX=my01 npm run build
 
 ### 添加原图增强规则
 
-在 `src/imageEnhancers.js` 中注册规则：
+在 `src/images/imageEnhancers.js` 中注册规则：
 
 ```javascript
 registerEnhancer({
