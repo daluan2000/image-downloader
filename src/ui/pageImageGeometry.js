@@ -112,7 +112,7 @@ function getPaddingBox(bounds, style, scale, includePadding) {
   };
 }
 
-function getPseudoBounds(element, bounds, style, view) {
+export function getPseudoBounds(element, bounds, style, view) {
   if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return null;
   let containing = bounds;
   if (style.position === 'fixed') {

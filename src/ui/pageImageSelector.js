@@ -2,7 +2,8 @@ import { LAZY_IMAGE_ATTRIBUTES } from '../images/imageCapture.js';
 import { getComposedParent, getElementWindow } from '../images/imageSources.js';
 import { createRateLimiter } from '../runtime/rateLimit.js';
 import {
-  clipImageBounds, getHitContexts, getTargetBounds, hasArea, hitPointInFrame, intersectBounds, projectBounds,
+  clipImageBounds, getHitContexts, getPseudoBounds, getTargetBounds, hasArea, hitPointInFrame, intersectBounds,
+  projectBounds,
 } from './pageImageGeometry.js';
 
 export const DEFAULT_CHECKBOX_SIZE = 18;
@@ -22,6 +23,7 @@ const SCAN_YIELD_MS = 32;
 const SCAN_SLICE_LIMIT = 120;
 const PLACEMENT_SLICE_MS = 6;
 const DOWNLOADER_CONTROL_IDS = new Set(['id-panel', 'id-floating-btn']);
+const WINDOW_ROLES = new Set(['dialog', 'alertdialog', 'menu', 'listbox', 'tooltip']);
 const CONTROL_EVENTS = [
   'pointerdown', 'pointerup', 'mousedown', 'mouseup', 'touchstart', 'touchend',
   'click', 'dblclick', 'auxclick', 'keydown', 'keyup', 'input', 'change',
@@ -45,6 +47,7 @@ const CHECKBOX_STYLE = `
     display: block;
     contain: paint;
   }
+  label[hidden] { display: none; }
   .overflow {
     position: fixed;
     right: 8px;
@@ -166,39 +169,78 @@ function isTransparent(style) {
     && style.borderStyle === 'none';
 }
 
-function createImageHitTest(image, host, pseudo, transparentHits) {
-  const getTransparency = (hit) => {
-    if (!transparentHits.has(hit)) {
-      const view = getElementWindow(hit);
-      const style = view.getComputedStyle(hit);
-      const alpha = /^rgba\(.*,\s*([\d.]+)\)$/.exec(style.backgroundColor)?.[1];
-      const noGeneratedContent = () => ['::before', '::after'].every((pseudo) => {
-        const pseudoStyle = view.getComputedStyle(hit, pseudo);
-        return pseudoStyle.content === 'none' || pseudoStyle.content === 'normal'
-          || (pseudoStyle.content === '""' && isTransparent(pseudoStyle));
-      });
-      const transparentBox = ['a', 'div', 'span', 'section', 'article', 'p', 'figcaption'].includes(hit.localName)
-        && isTransparent(style) && noGeneratedContent();
-      const hasText = Array.from(hit.childNodes ?? []).some((node) => node.nodeType === 3 && node.textContent.trim());
-      const transparent = style.opacity === '0' || (transparentBox && !hasText);
-      const translucent = transparentBox || (style.opacity && Number(style.opacity) < 1)
-        || (Number(alpha) > 0 && Number(alpha) < 1 && style.backgroundImage === 'none' && noGeneratedContent());
-      transparentHits.set(hit, transparent ? 2 : translucent ? 1 : 0);
-    }
-    return transparentHits.get(hit);
+function getHitOcclusion(hit) {
+  const view = getElementWindow(hit);
+  const style = view.getComputedStyle(hit);
+  if (style.opacity === '0') return [];
+  if (!['a', 'div', 'span', 'section', 'article', 'p', 'figcaption'].includes(hit.localName)
+      || !isTransparent(style)) return null;
+  if (Array.from(hit.childNodes ?? []).some((node) => node.nodeType === 3 && node.textContent.trim())) return null;
+
+  const pseudoBounds = [];
+  for (const pseudo of ['::before', '::after']) {
+    const generated = view.getComputedStyle(hit, pseudo);
+    if (!generated.content || ['none', 'normal'].includes(generated.content)
+        || generated.display === 'none' || ['hidden', 'collapse'].includes(generated.visibility)
+        || generated.opacity === '0') continue;
+    if (generated.content === '""' && isTransparent(generated)) continue;
+    if (generated.content !== '""' || !['absolute', 'fixed'].includes(generated.position)
+        || (generated.transform && generated.transform !== 'none')) return null;
+    const bounds = getPseudoBounds(hit, hit.getBoundingClientRect(), generated, view);
+    if (hasArea(bounds)) pseudoBounds.push(bounds);
+  }
+  return pseudoBounds;
+}
+
+function isWithin(element, container) {
+  for (let current = element; current; current = getComposedParent(current)) {
+    if (current === container) return true;
+  }
+  return false;
+}
+
+function getForegroundWindow(element, cache) {
+  if (!element) return null;
+  if (cache.has(element)) return cache.get(element);
+  const { position, zIndex } = getElementWindow(element).getComputedStyle(element);
+  const root = element.ownerDocument;
+  const isWindow = DOWNLOADER_CONTROL_IDS.has(element.id) || element.localName === 'dialog'
+    || WINDOW_ROLES.has(element.getAttribute('role')) || (element.showPopover && element.matches(':popover-open'))
+    || position === 'fixed' || position === 'sticky'
+    || (position === 'absolute' && Number(zIndex) > 0
+      && (element.offsetParent === root.body || element.offsetParent === root.documentElement));
+  const owner = isWindow ? element : getForegroundWindow(getComposedParent(element), cache);
+  cache.set(element, owner);
+  return owner;
+}
+
+function createImageHitTest(image, host, pseudo, hitOcclusions, windowCache, imageWindow) {
+  const isClear = (hit, x, y) => {
+    if (!hitOcclusions.has(hit)) hitOcclusions.set(hit, getHitOcclusion(hit));
+    const pseudoBounds = hitOcclusions.get(hit);
+    return pseudoBounds && !pseudoBounds.some(({ left, right, top, bottom }) => (
+      x >= left && x < right && y >= top && y < bottom
+    ));
   };
 
   const pointerEventsNone = getElementWindow(image).getComputedStyle(image, pseudo || null).pointerEvents === 'none';
   const hitsTarget = (hit) => hit === image || (pointerEventsNone && hit.contains(image));
+  const isForeignWindow = (hit) => {
+    const foreground = getForegroundWindow(hit, windowCache);
+    return foreground && foreground !== imageWindow && !isWithin(image, foreground);
+  };
   const contexts = [...getHitContexts(image), { boundary: image }];
-  const getVisibility = (x, y) => {
+  const inspectPoint = (x, y) => {
     let root = document;
-    let visibility = 2;
+    let covered = false;
     for (const { root: next, boundary, frame } of contexts) {
       const matches = (hit) => hit === boundary || (!next && hitsTarget(hit));
       const top = root.elementFromPoint?.(x, y);
       if (!top || !matches(top)) {
-        if (top && top !== host && !getTransparency(top)) return 0;
+        if (top && top !== host) {
+          if (isForeignWindow(top)) covered = true;
+          else if (!isClear(top, x, y)) return { clear: false, covered };
+        }
         let matched = false;
         for (const hit of root.elementsFromPoint?.(x, y) || []) {
           if (hit === host) continue;
@@ -206,23 +248,23 @@ function createImageHitTest(image, host, pseudo, transparentHits) {
             matched = true;
             break;
           }
-          visibility = Math.min(visibility, getTransparency(hit));
-          if (!visibility) return 0;
+          if (isForeignWindow(hit)) covered = true;
+          else if (!isClear(hit, x, y)) return { clear: false, covered };
         }
-        if (!matched) return 0;
+        if (!matched && !covered) return { clear: false, covered };
       }
       if (frame) ({ x, y } = hitPointInFrame(boundary, x, y));
       root = next;
     }
-    return visibility;
+    return { clear: true, covered };
   };
 
   const samples = new Map();
-  return (x, y, allowTranslucent = false) => {
+  return (x, y) => {
     if (!samples.has(y)) samples.set(y, new Map());
     const row = samples.get(y);
-    if (!row.has(x)) row.set(x, getVisibility(x, y));
-    return row.get(x) >= (allowTranslucent ? 1 : 2);
+    if (!row.has(x)) row.set(x, inspectPoint(x, y));
+    return row.get(x);
   };
 }
 
@@ -237,83 +279,58 @@ function clamp(value, min, max) {
   return Math.max(min, Math.min(value, max));
 }
 
-function* sampleAxis(start, end) {
-  const steps = Math.max(1, Math.min(4, Math.ceil(Math.abs(end - start) / 8)));
-  for (let index = 0; index <= steps; index++) {
-    yield start + (end - start) * index / steps;
+function getPlacementCoordinates(start, end, preferred, size) {
+  const steps = Math.max(1, Math.min(8, Math.ceil((end - start) / Math.max(2, size / 3))));
+  const coordinates = new Set([preferred]);
+  for (const offset of [-size, -size / 2, size / 2, size]) {
+    coordinates.add(clamp(preferred + offset, start, end));
   }
+  for (let index = 0; index <= steps; index++) {
+    coordinates.add(start + (end - start) * index / steps);
+  }
+  return [...coordinates];
 }
 
-function getCheckboxPosition(bounds, viewport, maxSize, hitsImage, occupied) {
+function getCheckboxPosition(bounds, maxSize, inspectPoint, occupied) {
   const width = bounds.right - bounds.left;
   const height = bounds.bottom - bounds.top;
   const size = Math.min(maxSize, width, height);
-  const insetX = Math.min(CHECKBOX_INSET, width - size);
-  const insetY = Math.min(CHECKBOX_INSET, height - size);
-  const right = bounds.right - size - insetX;
-  const left = bounds.left + insetX;
-  const top = bounds.top + insetY;
-  const bottom = bounds.bottom - size - insetY;
+  const left = bounds.right - size - Math.min(CHECKBOX_INSET, width - size);
+  const top = bounds.top + Math.min(CHECKBOX_INSET, height - size);
+  const hitsImage = (x, y) => inspectPoint(x, y).clear;
   const fits = (x, y) => !overlaps(x, y, size, occupied) && canPlaceCheckbox(x, y, size, hitsImage);
-  for (const [x, y] of [[right, top], [left, top], [right, bottom], [left, bottom]]) {
-    if (fits(x, y)) return { left: x, top: y, size };
-  }
-  // One bounded pass locates exposed areas before trying a smaller box.
-  const marginX = Math.min(0.5, width / 2);
-  const marginY = Math.min(0.5, height / 2);
-  const visible = (x, y) => hitsImage(x, y, true);
-  let exposedPoint = null;
-  let unoccupiedPoint = null;
-  for (const y of sampleAxis(bounds.top + marginY, bounds.bottom - marginY)) {
-    for (const x of sampleAxis(bounds.right - marginX, bounds.left + marginX)) {
-      if (!visible(x, y)) continue;
-      const candidateLeft = clamp(x - size / 2, bounds.left, bounds.right - size);
-      const candidateTop = clamp(y - size / 2, bounds.top, bounds.bottom - size);
-      if (fits(candidateLeft, candidateTop)) return { left: candidateLeft, top: candidateTop, size };
-      exposedPoint ??= { x, y };
-      if (!overlaps(x, y, 0, occupied)) unoccupiedPoint ??= { x, y };
+  if (fits(left, top)) return { left, top, size };
+
+  const xs = getPlacementCoordinates(bounds.left, bounds.right - size, left, size);
+  const ys = getPlacementCoordinates(bounds.top, bounds.bottom - size, top, size);
+  const candidates = [];
+  for (const y of ys) {
+    for (const x of xs) {
+      if (x === left && y === top) continue;
+      candidates.push({ x, y, distance: Math.hypot(x - left, y - top) });
     }
   }
-  const point = unoccupiedPoint ?? exposedPoint;
-  if (!point) return null;
-  const position = findVisibleBox(point.x, point.y, bounds, size, visible, unoccupiedPoint ? occupied : []);
-  if (!overlaps(position.left, position.top, position.size, occupied)) return position;
-  return getOverlayPosition(point.x, point.y, viewport, position.size, occupied);
-}
-
-function findVisibleBox(x, y, bounds, maxSize, hitsImage, occupied) {
-  const anchorBox = (size, anchorX, anchorY) => ({
-    left: clamp(x - size * anchorX, bounds.left, bounds.right - size),
-    top: clamp(y - size * anchorY, bounds.top, bounds.bottom - size),
-    size,
-  });
-  let low = 0;
-  let high = maxSize;
-  let best = anchorBox(Math.min(maxSize, 0.25), 0.5, 0.5);
-  const anchors = [[0, 0], [1, 0], [0, 1], [1, 1], [0.5, 0.5]];
-  for (let step = 0; step < 9; step += 1) {
-    const size = (low + high) / 2;
-    const candidate = anchors.map(([ax, ay]) => anchorBox(size, ax, ay))
-      .find(({ left, top }) => !overlaps(left, top, size, occupied) && canPlaceCheckbox(left, top, size, hitsImage));
-    if (candidate) {
-      best = candidate;
-      low = size;
-    } else {
-      high = size;
+  candidates.sort((a, b) => a.distance - b.distance);
+  const clear = candidates.find(({ x, y }) => fits(x, y));
+  if (clear) {
+    // Move the full-size control toward the corner until it reaches the obstruction.
+    let blocked = 0;
+    let available = 1;
+    while ((available - blocked) * clear.distance > 1) {
+      const fraction = (blocked + available) / 2;
+      if (fits(left + (clear.x - left) * fraction, top + (clear.y - top) * fraction)) available = fraction;
+      else blocked = fraction;
     }
+    return { left: left + (clear.x - left) * available, top: top + (clear.y - top) * available, size };
   }
-  return best;
-}
 
-function getOverlayPosition(x, y, viewport, size, occupied) {
-  size = Math.min(size, viewport.right - viewport.left, viewport.bottom - viewport.top);
-  const left = clamp(x - size / 2, viewport.left, viewport.right - size);
-  const top = clamp(y - size / 2, viewport.top, viewport.bottom - size);
   if (!overlaps(left, top, size, occupied)) return { left, top, size };
+  return getOverlayPosition(left, top, bounds, size, occupied) ?? { left, top, size, overflow: true };
+}
 
-  // Try the closest open slot when several controls share the same visible area.
-  const xs = [left, viewport.left, viewport.right - size];
-  const ys = [top, viewport.top, viewport.bottom - size];
+function getOverlayPosition(left, top, bounds, size, occupied) {
+  const xs = [left, bounds.left, bounds.right - size];
+  const ys = [top, bounds.top, bounds.bottom - size];
   for (const box of occupied) {
     xs.push(box.left - size, box.right);
     ys.push(box.top - size, box.bottom);
@@ -324,13 +341,13 @@ function getOverlayPosition(x, y, viewport, size, occupied) {
   const candidateYs = [...new Set(ys)].slice(0, 8);
   for (const candidateTop of candidateYs) {
     for (const candidateLeft of candidateXs) {
-      if (fitsInBounds(candidateLeft, candidateTop, size, viewport)
+      if (fitsInBounds(candidateLeft, candidateTop, size, bounds)
         && !overlaps(candidateLeft, candidateTop, size, occupied)) {
         return { left: candidateLeft, top: candidateTop, size };
       }
     }
   }
-  return { overflow: true, size };
+  return null;
 }
 
 export class PageImageSelector {
@@ -787,14 +804,17 @@ export class PageImageSelector {
     if (input.checked !== checked) input.checked = checked;
   }
 
-  syncHost() {
+  getPlacementContainer() {
     const dialogs = [...document.querySelectorAll('dialog:modal')];
     const dialog = dialogs.reverse().find((item) => isVisible(item) && item.getClientRects().length);
-    const container = dialog ?? document.fullscreenElement ?? document.documentElement;
+    return dialog ?? document.fullscreenElement ?? document.documentElement;
+  }
+
+  syncHost(container) {
     if (this.host.parentElement === container) return;
     if (this.host.matches(':popover-open')) this.host.hidePopover();
     container.append(this.host);
-    if (dialog && this.host.showPopover) {
+    if (container.localName === 'dialog' && this.host.showPopover) {
       this.host.setAttribute('popover', 'manual');
       this.host.showPopover();
     } else {
@@ -816,7 +836,12 @@ export class PageImageSelector {
         const { done, value } = this.placementWork.next();
         if (done) {
           this.placementWork = null;
-          this.applyPlacements(value);
+          if (value.container === this.getPlacementContainer()) {
+            this.applyPlacements(value.placements);
+            this.syncHost(value.container);
+          } else {
+            this.refreshRequested = true;
+          }
           break;
         }
       } while (performance.now() < deadline);
@@ -825,25 +850,30 @@ export class PageImageSelector {
   }
 
   *collectPlacements() {
-    this.syncHost();
+    const container = this.getPlacementContainer();
     const viewport = getViewport();
     const clipCache = new Map();
     const ancestorCache = new Map();
-    const transparentHits = new Map();
+    const hitOcclusions = new Map();
+    const windowCache = new Map();
     const placements = new Map();
-    const occupied = [];
+    const occupiedByWindow = new Map();
+    const pageControls = [];
     for (const id of DOWNLOADER_CONTROL_IDS) {
       const box = document.getElementById(id)?.getBoundingClientRect();
-      if (box && hasArea(box)) occupied.push(box);
+      if (hasArea(box)) pageControls.push(box);
     }
     const candidates = new Set([...this.visibleImages, ...this.positionedImages]);
     for (const image of candidates) {
       yield;
-      if (!image.isConnected) continue;
+      if (!image.isConnected || (container !== document.documentElement && !isWithin(image, container))) continue;
       const elementBounds = image.getBoundingClientRect();
       const inViewport = isInViewport(image, elementBounds, viewport);
       const targets = this.targets.get(image);
       if ((!inViewport && !this.positionedImages.has(image)) || !targets || !isVisible(image, ancestorCache)) continue;
+      const imageWindow = getForegroundWindow(image, windowCache);
+      if (!occupiedByWindow.has(imageWindow)) occupiedByWindow.set(imageWindow, []);
+      const occupied = occupiedByWindow.get(imageWindow);
       const alt = (image.alt || image.getAttribute('aria-label') || image.title)?.trim();
       const name = alt ? `选择图片：${alt}` : '选择图片';
       const slots = new Map();
@@ -854,19 +884,20 @@ export class PageImageSelector {
         if (!hasArea(visibleBounds)) continue;
         const bounds = clipImageBounds(image, visibleBounds, clipCache);
         if (!hasArea(bounds)) continue;
-        const hitsImage = createImageHitTest(image, this.host, target.pseudo, transparentHits);
-        const position = getCheckboxPosition(bounds, viewport, this.checkboxSize, hitsImage, occupied);
-        if (!position) continue;
+        const inspectPoint = createImageHitTest(image, this.host, target.pseudo, hitOcclusions, windowCache, imageWindow);
+        const position = getCheckboxPosition(bounds, this.checkboxSize, inspectPoint, occupied);
+        const { left, top, size } = position;
+        const hidden = overlaps(left, top, size, pageControls)
+          || !canPlaceCheckbox(left, top, size, (x, y) => !inspectPoint(x, y).covered);
         if (!position.overflow) {
-          const { left, top, size } = position;
           occupied.push({ left, top, right: left + size, bottom: top + size });
         }
         const label = targets.size === 1 ? name : `${name}（${slots.size + 1}/${targets.size}）`;
-        slots.set(slot, { ...position, src: target.src, name: label });
+        slots.set(slot, { ...position, hidden, src: target.src, name: label });
       }
       if (slots.size) placements.set(image, slots);
     }
-    return placements;
+    return { container, placements };
   }
 
   applyPlacements(placements) {
@@ -886,13 +917,13 @@ export class PageImageSelector {
       for (const [slot, position] of slots) {
         if (this.targets.get(image).get(slot)?.src !== position.src) continue;
         this.updateControl(image, slot, position);
-        hasOverflow ||= Boolean(position.overflow);
+        hasOverflow ||= Boolean(position.overflow && !position.hidden);
       }
     }
     this.overflow.hidden = !hasOverflow;
   }
 
-  updateControl(image, slot, { left, top, size, src, name, overflow }) {
+  updateControl(image, slot, { left, top, size, src, name, overflow, hidden }) {
     const control = this.controls.get(image)?.get(slot) ?? this.createControl(image, slot);
     control.src = src;
     const { input, label } = control;
@@ -901,10 +932,11 @@ export class PageImageSelector {
       control.name = name;
     }
     this.syncControlSelection(control);
+    if (label.hidden !== hidden) label.hidden = hidden;
     const parent = overflow ? this.overflow : this.root;
     if (label.parentNode !== parent && label.parentElement !== parent) parent.append(label);
-    if (control.left !== left) label.style.left = left === undefined ? '' : `${left}px`;
-    if (control.top !== top) label.style.top = top === undefined ? '' : `${top}px`;
+    if (control.left !== left || control.overflow !== overflow) label.style.left = overflow ? '' : `${left}px`;
+    if (control.top !== top || control.overflow !== overflow) label.style.top = overflow ? '' : `${top}px`;
     if (control.size !== size) {
       label.style.width = `${size}px`;
       label.style.height = `${size}px`;
@@ -913,6 +945,7 @@ export class PageImageSelector {
     control.left = left;
     control.top = top;
     control.size = size;
+    control.overflow = overflow;
   }
 
   createControl(image, slot) {
@@ -924,7 +957,7 @@ export class PageImageSelector {
     label.append(input, indicator);
     const control = { label, input, src: '' };
     input.addEventListener('change', () => {
-      if (this.controls.get(image)?.get(slot) !== control) return;
+      if (label.hidden || this.controls.get(image)?.get(slot) !== control) return;
       const current = image.isConnected ? this.readTargets(image).get(slot) : null;
       if (!current || current.src !== control.src) {
         this.syncControlSelection(control);

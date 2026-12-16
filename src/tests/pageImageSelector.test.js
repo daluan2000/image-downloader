@@ -145,10 +145,11 @@ function setup(t) {
   ));
   document.elementFromPoint = (x, y) => document.elementsFromPoint(x, y)[0];
   window.location = new URL('https://example.test/');
-  window.getComputedStyle = (element) => ({
+  window.getComputedStyle = (element, pseudo) => ({
     overflowX: 'visible', overflowY: 'visible', position: 'static',
     backgroundColor: 'rgba(0, 0, 0, 0)', backgroundImage: 'none',
-    boxShadow: 'none', borderStyle: 'none', content: 'none', ...element.style,
+    boxShadow: 'none', borderStyle: 'none', content: 'none',
+    ...(pseudo ? element.pseudoStyles?.[pseudo] : element.style),
   });
   coarsePointer.matches = true;
   window.matchMedia = () => coarsePointer;
@@ -227,7 +228,7 @@ function getControl(selector, image) {
   return selector.controls.get(image)?.values().next().value;
 }
 
-test('refresh coalesces events and the checkbox moves when its corner is covered or clipped', (t) => {
+test('the downloader panel hides a checkbox in place while refreshes coalesce', (t) => {
   const { document, window, selector, frames, appendImage, flush } = setup(t);
   const image = appendImage();
   selector.start();
@@ -251,11 +252,22 @@ test('refresh coalesces events and the checkbox moves when its corner is covered
   const panel = document.createElement('div');
   panel.id = 'id-panel';
   panel.style.backgroundColor = 'rgb(255, 255, 255)';
-  document.elementsFromPoint = (x) => x >= 70 ? [panel, image] : [selector.host, image];
+  panel.bounds = { left: 92, top: 0, right: 180, bottom: 60 };
+  document.body.append(panel);
+  document.elementsFromPoint = (x) => x >= panel.bounds.left ? [panel, image] : [selector.host, image];
   selector.mutationObserver.notify([{ type: 'attributes', target: panel }]);
   flush();
   assert.equal(getControl(selector, image), control);
-  assert.equal(control.label.style.left, '6px');
+  assert.equal(control.label.hidden, true);
+  assert.equal(control.left, 76);
+  assert.equal(control.top, 6);
+  assert.equal(control.size, 18);
+
+  panel.bounds = { left: 110, top: 0, right: 198, bottom: 60 };
+  selector.mutationObserver.notify([{ type: 'attributes', target: panel }]);
+  flush();
+  assert.equal(control.label.hidden, false);
+  assert.equal(control.left, 76);
 
   document.elementsFromPoint = () => [image];
   image.bounds = { left: 0, top: -10, right: 100, bottom: 90 };
@@ -269,6 +281,53 @@ test('refresh coalesces events and the checkbox moves when its corner is covered
   flush();
   assert.equal(control.label.style.left, '76px');
   assert.equal(control.label.style.top, '6px');
+});
+
+test('a site window conceals only the controls behind it without displacing them', (t) => {
+  const { document, selector, appendImage, flush } = setup(t);
+  const background = appendImage();
+  const neighbor = appendImage(120, 'neighbor.png');
+  const popup = document.createElement('div');
+  const foreground = appendImage(0, 'foreground.png');
+  popup.style.position = 'fixed';
+  popup.style.backgroundColor = 'rgb(255, 255, 255)';
+  popup.append(foreground);
+  let open = false;
+  popup.hidden = foreground.hidden = true;
+  document.body.append(popup);
+  document.elementsFromPoint = (x, y) => {
+    if (x >= 120) return [neighbor];
+    if (open && x >= 70 && y < 50) return [foreground, popup, background];
+    return [background];
+  };
+
+  selector.start();
+  flush();
+  const control = getControl(selector, background);
+  const neighborControl = getControl(selector, neighbor);
+  control.input.checked = true;
+  control.input.dispatchEvent(new Event('change'));
+  assert.equal(control.left, 76);
+  assert.equal(neighborControl.left, 196);
+
+  open = true;
+  popup.hidden = foreground.hidden = false;
+  selector.scheduleRefresh();
+  flush();
+  assert.equal(control.label.hidden, true);
+  assert.equal(control.left, 76);
+  assert.equal(neighborControl.label.hidden, false);
+  assert.equal(neighborControl.left, 196);
+  assert.equal(getControl(selector, foreground)?.label.hidden, false);
+  assert.equal(getControl(selector, foreground)?.left, 76);
+
+  open = false;
+  popup.hidden = foreground.hidden = true;
+  selector.scheduleRefresh();
+  flush();
+  assert.equal(control.label.hidden, false);
+  assert.equal(control.left, 76);
+  assert.equal(control.input.checked, true);
 });
 
 test('image additions, moves, viewport exits and removals update the observed controls', (t) => {
@@ -443,25 +502,59 @@ test('selection syncs duplicate URLs and rejects a click after an image node cha
   assert.deepEqual([...selected], ['image.png']);
 });
 
-test('a transparent hit target within the same card leaves the thumbnail selectable', (t) => {
-  const { document, selector, appendImage, flush } = setup(t);
+test('overlapping image targets keep their checkboxes independently clickable when covered', (t) => {
+  const { document, selector, appendImage, flush, selected } = setup(t);
   const image = appendImage();
   const card = document.createElement('div');
-  const link = document.createElement('a');
-  link.bounds = image.bounds;
-  card.append(image, link);
+  const other = appendImage(0, 'other.png');
+  const cover = document.createElement('div');
+  cover.style.backgroundColor = 'rgb(0, 0, 0)';
+  card.append(image, other, cover);
   document.body.append(card);
-  document.elementsFromPoint = () => [link, image];
+  document.elementsFromPoint = () => [cover, other, image];
+
+  selector.start();
+  flush();
+  const first = getControl(selector, image);
+  const second = getControl(selector, other);
+  assert.equal(first.left, 76);
+  assert.equal(first.top, 6);
+  assert.ok(Math.abs(first.left - second.left) >= 18 || Math.abs(first.top - second.top) >= 18);
+  for (const { input } of [first, second]) {
+    input.checked = true;
+    input.dispatchEvent(new Event('change'));
+  }
+  assert.deepEqual([...selected], ['image.png', 'other.png']);
+});
+
+test('a card overlay with a bottom gradient leaves its thumbnail selectable above the gradient', (t) => {
+  const { document, selector, appendImage, flush } = setup(t);
+  const image = appendImage();
+  const overlay = document.createElement('div');
+  overlay.bounds = image.bounds;
+  overlay.style.position = 'absolute';
+  const shade = {
+    content: '""', position: 'absolute', bottom: '0px', width: '100%', height: '48px',
+    pointerEvents: 'none', backgroundImage: 'linear-gradient(transparent, rgba(0, 0, 0, 0.55))',
+  };
+  overlay.pseudoStyles = { '::before': shade };
+  const badge = document.createElement('div');
+  badge.style.backgroundColor = 'rgb(0, 0, 0)';
+  document.body.append(overlay, badge);
+  document.elementsFromPoint = (x, y) => x >= 68 && y < 35 ? [badge, overlay, image] : [overlay, image];
 
   selector.start();
   selector.intersectionObserver.notify([{ target: image, isIntersecting: true }]);
   flush();
-  assert.ok(selector.controls.has(image));
+  const control = getControl(selector, image);
+  assert.ok(control.left > 49 && control.left <= 50);
+  assert.equal(control.top, 6);
 
-  link.style.backgroundColor = 'rgb(0, 0, 0)';
+  Object.assign(shade, { height: '100%', backgroundImage: 'none', backgroundColor: 'rgb(0, 0, 0)' });
   selector.scheduleRefresh();
   flush();
-  assert.equal(selector.controls.size, 0);
+  assert.equal(control.left, 76);
+  assert.equal(control.top, 6);
 });
 
 test('the overlay follows a native modal and restores the covered image selection when it closes', (t) => {
@@ -483,7 +576,9 @@ test('the overlay follows a native modal and restores the covered image selectio
   document.elementsFromPoint = (x, y) => x < 100 ? [modal] : pageHits(x, y);
   selector.scheduleRefresh();
   flush();
-  assert.deepEqual([...selector.controls.keys()], [displayed]);
+  assert.equal(selector.controls.size, 1);
+  assert.ok(selector.controls.has(displayed));
+  assert.equal(selector.controls.has(tile), false);
   assert.equal(selector.host.parentElement, modal);
 
   modal.hidden = true;
@@ -629,11 +724,10 @@ test('a picture uses a larger captured candidate from the matching responsive so
   assert.ok(capture.getAllImages().some(({ src }) => src === getControl(selector, image).src));
 });
 
-test('a visible sliver shrinks the checkbox until the image is fully covered', (t) => {
+test('a narrow visible strip and full coverage both keep the full-size checkbox at the upper right', (t) => {
   const { document, window, selector, appendImage, flush, changes } = setup(t);
   const image = appendImage();
   const panel = document.createElement('div');
-  panel.id = 'id-panel';
   panel.style.backgroundColor = 'rgb(255, 255, 255)';
   let exposedWidth = 4;
   document.elementsFromPoint = (x) => x < exposedWidth ? [image] : [panel, image];
@@ -641,20 +735,41 @@ test('a visible sliver shrinks the checkbox until the image is fully covered', (
   flush();
 
   const control = getControl(selector, image);
-  assert.ok(parseFloat(control.label.style.width) > 0);
-  assert.ok(parseFloat(control.label.style.width) <= exposedWidth);
-  assert.equal(control.label.style.left, '0px');
+  assert.equal(control.size, 18);
+  assert.equal(control.left, 76);
+  assert.equal(control.top, 6);
   control.input.checked = true;
   control.input.dispatchEvent(new Event('change'));
   exposedWidth = 0;
   window.dispatchEvent(new Event('scroll'));
   flush();
-  assert.equal(selector.controls.size, 0);
-  exposedWidth = 6;
+  assert.equal(getControl(selector, image).left, 76);
+  assert.ok(getControl(selector, image).input.checked);
+  exposedWidth = 30;
   window.dispatchEvent(new Event('scroll'));
   flush();
-  assert.ok(getControl(selector, image).input.checked);
+  assert.ok(control.left > 11 && control.left <= 12);
+  assert.equal(control.top, 6);
+  assert.ok(control.input.checked);
   assert.equal(changes.length, 1);
+});
+
+test('a clear region inside the image can hold the full-size checkbox', (t) => {
+  const { document, selector, appendImage, flush } = setup(t);
+  const image = appendImage();
+  const cover = document.createElement('div');
+  cover.style.backgroundColor = 'rgb(0, 0, 0)';
+  document.body.append(cover);
+  document.elementsFromPoint = (x, y) => (
+    x >= 30 && x < 55 && y >= 30 && y < 55 ? [image] : [cover, image]
+  );
+
+  selector.start();
+  flush();
+  const { left, top, size } = getControl(selector, image);
+  assert.equal(size, 18);
+  assert.ok(left >= 30 && left + size <= 55);
+  assert.ok(top >= 30 && top + size <= 55);
 });
 
 test('opaque coverage has a bounded hit-test cost per image', (t) => {
@@ -670,8 +785,8 @@ test('opaque coverage has a bounded hit-test cost per image', (t) => {
 
   selector.start();
   flush();
-  assert.equal(selector.controls.size, 0);
-  assert.ok(topHits > 0 && topHits <= 6 * 29);
+  assert.equal(selector.controls.size, 6);
+  assert.ok(topHits > 0 && topHits <= 6 * 148);
   assert.equal(stackHits, 0);
 });
 
