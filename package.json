@@ -1,6 +1,6 @@
 {
   "name": "image-downloader",
-  "version": "1.2.2",
+  "version": "1.2.7",
   "description": "批量捕获并下载网页图片的 Tampermonkey 用户脚本",
   "private": true,
   "type": "module",

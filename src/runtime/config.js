@@ -23,6 +23,7 @@ export const config = {
       downloadHistory: 'imageDownloader_download_history',
       gifQualityMode: 'imageDownloader_gif_quality_mode',
       sizeFilter: 'imageDownloader_size_filter',
+      pageSelectionEnabled: 'imageDownloader_page_selection_enabled',
     },
     autoCapture: {
       minScanInterval: 200,

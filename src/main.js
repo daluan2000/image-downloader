@@ -18,7 +18,7 @@ function isTopWindow() {
 
 export const USERSCRIPT_HEADER = `// @name         Image Downloader
 // @namespace    http://tampermonkey.net/
-// @version      1.2.2
+// @version      1.2.7
 // @description  图片批量下载器 - 捕获页面图片并支持批量下载
 // @match        https://*/*
 // @match        http://*/*
@@ -63,6 +63,8 @@ const GIF_QUALITY_MODE_KEY =
   config.imageDownloader?.storageKeys?.gifQualityMode || 'imageDownloader_gif_quality_mode';
 const SIZE_FILTER_KEY =
   config.imageDownloader?.storageKeys?.sizeFilter || 'imageDownloader_size_filter';
+const PAGE_SELECTION_ENABLED_KEY =
+  config.imageDownloader?.storageKeys?.pageSelectionEnabled || 'imageDownloader_page_selection_enabled';
 
 function normalizeGifQualityMode(mode) {
   return mode === 'low' ? 'low' : 'high';
@@ -206,6 +208,7 @@ function normalizeGifQualityMode(mode) {
   const captureBtn = panel.querySelector('#id-capture');
   const autoCaptureToggle = panel.querySelector('#id-auto-capture-toggle');
   const pageSelectionToggle = panel.querySelector('#id-page-selection-toggle');
+  pageSelectionToggle.disabled = true;
   const prefixInput = panel.querySelector('#id-prefix');
   const gifQualityToggle = panel.querySelector('#id-gif-quality-toggle');
   const minWidthInput = panel.querySelector('#id-min-width');
@@ -297,7 +300,9 @@ function normalizeGifQualityMode(mode) {
   const pageImageSelector = new PageImageSelector({
     isDownloaderUi: (element) => imageCapture.isDownloaderUiElement(element),
     getSource: (element) => {
-      const src = imageCapture.getImageElementSrc(element);
+      const src = element.localName === 'img'
+        ? imageCapture.getImageElementSrc(element)
+        : imageCapture.getBackgroundImageSrc(element);
       return imageCapture.isValidImage(src) ? src : null;
     },
     isSelected: (src) => downloadSelection.has(getImageDedupKey(src)),
@@ -312,13 +317,31 @@ function normalizeGifQualityMode(mode) {
     },
   });
 
-  pageSelectionToggle.addEventListener('change', () => {
+  function syncPageSelectionMode() {
     if (pageSelectionToggle.checked) {
       pageImageSelector.start();
     } else {
       pageImageSelector.stop();
     }
+  }
+
+  try {
+    pageSelectionToggle.checked = (await getItem(PAGE_SELECTION_ENABLED_KEY, false)) === true;
+  } catch (error) {
+    pageSelectionToggle.checked = false;
+    logger.warn('读取网页选图设置失败', error);
+  }
+  syncPageSelectionMode();
+  pageSelectionToggle.addEventListener('change', async () => {
+    syncPageSelectionMode();
+    try {
+      await setItem(PAGE_SELECTION_ENABLED_KEY, pageSelectionToggle.checked);
+    } catch (error) {
+      logger.warn('保存网页选图设置失败', error);
+      statusText.textContent = '保存网页选图设置失败';
+    }
   });
+  pageSelectionToggle.disabled = false;
 
   function syncSizeFilterControls() {
     for (const [key, input] of Object.entries(sizeInputs)) {
@@ -554,6 +577,9 @@ function normalizeGifQualityMode(mode) {
     }
 
     try {
+      await setItem(PAGE_SELECTION_ENABLED_KEY, false);
+      pageSelectionToggle.checked = false;
+      syncPageSelectionMode();
       await setItem(DOWNLOADED_HISTORY_KEY, []);
       sizeFilter = { ...DEFAULT_SIZE_FILTER };
       await setItem(SIZE_FILTER_KEY, sizeFilter);

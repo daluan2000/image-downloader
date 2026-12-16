@@ -150,7 +150,7 @@ export function createToolbar() {
     <div class="id-toolbar-settings">
       <div class="id-toolbar-modes" role="group" aria-label="图片模式">
         ${renderSwitch('id-auto-capture-toggle', '自动捕获', '开启后会在滚动和页面变化时持续累计图片')}
-        ${renderSwitch('id-page-selection-toggle', '网页选图', '在网页图片右上角显示复选框')}
+        ${renderSwitch('id-page-selection-toggle', '网页选图', '在网页可见图片上显示复选框')}
         ${renderSwitch('id-gif-quality-toggle', '动图清晰模式', '清晰下载速度更慢，体积更大', true)}
       </div>
       <div class="id-toolbar-file">

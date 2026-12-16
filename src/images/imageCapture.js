@@ -6,6 +6,19 @@ import { enhanceImageUrl } from './imageEnhancers.js';
 import { normalizeCapturedImageUrl } from './imageUrl.js';
 
 const DOWNLOADER_UI_SELECTOR = '#id-panel, #id-floating-btn, #id-page-image-overlay';
+export const LAZY_IMAGE_ATTRIBUTES = [
+  'data-src', 'data-original', 'data-lazy', 'data-srcset', 'data-lazy-src', 'data-src-hq',
+  'data:image', 'data-ks-lazyload', 'data-url', 'data-ks-observersrc',
+];
+
+function getLazyImageValue(element, attribute) {
+  const value = element.getAttribute(attribute)?.trim();
+  if (value && attribute === 'data-srcset') {
+    if (value.startsWith('data:')) return value.split(/\s+/, 1)[0];
+    return value.split(/[,\s]/, 1)[0];
+  }
+  return value;
+}
 
 export class ImageCapture {
   /**
@@ -90,11 +103,26 @@ export class ImageCapture {
   getImageElementSrc(img) {
     if (this.isDownloaderUiElement(img)) return null;
 
-    // 优先使用真实 URL（非空、非占位符）
-    return this.getImageSrc(img.currentSrc) || this.getImageSrc(img.src) ||
-                this.getImageSrc(img.dataset?.src) ||
-                this.getImageSrc(img.dataset?.original) || this.getImageSrc(img.dataset?.lazy) ||
-                this.getImageSrc(img.getAttribute('data-src')) || this.getImageSrc(img.getAttribute('data-original'));
+    const renderedSrc = this.getImageSrc(img.currentSrc) || this.getImageSrc(img.src);
+    if (renderedSrc) return renderedSrc;
+
+    for (const attribute of LAZY_IMAGE_ATTRIBUTES) {
+      const src = this.getImageSrc(getLazyImageValue(img, attribute));
+      if (src) return src;
+    }
+    return null;
+  }
+
+  getBackgroundImageSrc(element) {
+    if (this.isDownloaderUiElement(element)) return null;
+
+    const background = window.getComputedStyle(element).backgroundImage;
+    if (!background || background === 'none') return null;
+    for (const url of this.extractUrls(background)) {
+      const src = this.getImageSrc(url);
+      if (this.isValidImage(src)) return src;
+    }
+    return null;
   }
 
   /**
@@ -103,33 +131,10 @@ export class ImageCapture {
   processLazySrc(el, imagesByUrl) {
     if (this.isDownloaderUiElement(el)) return;
 
-    // 常见的懒加载属性
-    const lazyAttrs = [
-      'data-src', 'data-original', 'data-lazy', 'data-srcset',
-      'data:image', 'data-ks-lazyload', 'data-url', 'data-ks-observersrc'
-    ];
-
-    lazyAttrs.forEach((attr) => {
-      let value = el.dataset?.[attr.replace('data-', '')] || el.getAttribute(attr);
-      
-      if (attr === 'data-image' && value) {
-        // 特殊处理 data-image JSON 格式
-        try {
-          const data = JSON.parse(value);
-          value = data.src || data.url || data.original;
-        } catch {}
-      }
-      
-      if (value) {
-        // 处理 srcset 格式
-        if (attr.includes('srcset') || attr === 'data-srcset') {
-          value = value.split(',')[0]?.trim()?.split(' ')[0];
-        }
-        
-        const src = this.getImageSrc(value);
-        if (src) imagesByUrl.set(src, this.createImageInfo(src, 'lazy', el));
-      }
-    });
+    for (const attribute of LAZY_IMAGE_ATTRIBUTES) {
+      const src = this.getImageSrc(getLazyImageValue(el, attribute));
+      if (src) imagesByUrl.set(src, this.createImageInfo(src, 'lazy', el));
+    }
   }
 
   /**

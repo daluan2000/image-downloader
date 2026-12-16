@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Image Downloader
 // @namespace    http://tampermonkey.net/
-// @version      1.2.2
+// @version      1.2.7
 // @description  图片批量下载器 - 捕获页面图片并支持批量下载
 // @match        https://*/*
 // @match        http://*/*
@@ -13,7 +13,7 @@
 // @grant        GM_download
 // ==/UserScript==
 
-var _a, _b, _c, _d, _e, _f;
+var _a, _b, _c, _d, _e, _f, _g, _h;
 function createElement(tag, attrs = {}, html = "", text = "") {
   const element = document.createElement(tag);
   for (const [key, value] of Object.entries(attrs)) {
@@ -53,7 +53,8 @@ const config = {
     storageKeys: {
       downloadHistory: "imageDownloader_download_history",
       gifQualityMode: "imageDownloader_gif_quality_mode",
-      sizeFilter: "imageDownloader_size_filter"
+      sizeFilter: "imageDownloader_size_filter",
+      pageSelectionEnabled: "imageDownloader_page_selection_enabled"
     },
     autoCapture: {
       minScanInterval: 200,
@@ -1262,6 +1263,27 @@ function getImageDedupKey(url) {
   }
 }
 const DOWNLOADER_UI_SELECTOR$1 = "#id-panel, #id-floating-btn, #id-page-image-overlay";
+const LAZY_IMAGE_ATTRIBUTES = [
+  "data-src",
+  "data-original",
+  "data-lazy",
+  "data-srcset",
+  "data-lazy-src",
+  "data-src-hq",
+  "data:image",
+  "data-ks-lazyload",
+  "data-url",
+  "data-ks-observersrc"
+];
+function getLazyImageValue(element, attribute) {
+  var _a2;
+  const value = (_a2 = element.getAttribute(attribute)) == null ? void 0 : _a2.trim();
+  if (value && attribute === "data-srcset") {
+    if (value.startsWith("data:")) return value.split(/\s+/, 1)[0];
+    return value.split(/[,\s]/, 1)[0];
+  }
+  return value;
+}
 class ImageCapture {
   /**
    * 获取当前页面所有图片
@@ -1325,43 +1347,34 @@ class ImageCapture {
     if (src) imagesByUrl.set(src, this.createImageInfo(src, type, img));
   }
   getImageElementSrc(img) {
-    var _a2, _b2, _c2;
     if (this.isDownloaderUiElement(img)) return null;
-    return this.getImageSrc(img.currentSrc) || this.getImageSrc(img.src) || this.getImageSrc((_a2 = img.dataset) == null ? void 0 : _a2.src) || this.getImageSrc((_b2 = img.dataset) == null ? void 0 : _b2.original) || this.getImageSrc((_c2 = img.dataset) == null ? void 0 : _c2.lazy) || this.getImageSrc(img.getAttribute("data-src")) || this.getImageSrc(img.getAttribute("data-original"));
+    const renderedSrc = this.getImageSrc(img.currentSrc) || this.getImageSrc(img.src);
+    if (renderedSrc) return renderedSrc;
+    for (const attribute of LAZY_IMAGE_ATTRIBUTES) {
+      const src = this.getImageSrc(getLazyImageValue(img, attribute));
+      if (src) return src;
+    }
+    return null;
+  }
+  getBackgroundImageSrc(element) {
+    if (this.isDownloaderUiElement(element)) return null;
+    const background = window.getComputedStyle(element).backgroundImage;
+    if (!background || background === "none") return null;
+    for (const url of this.extractUrls(background)) {
+      const src = this.getImageSrc(url);
+      if (this.isValidImage(src)) return src;
+    }
+    return null;
   }
   /**
    * 处理懒加载属性
    */
   processLazySrc(el, imagesByUrl) {
     if (this.isDownloaderUiElement(el)) return;
-    const lazyAttrs = [
-      "data-src",
-      "data-original",
-      "data-lazy",
-      "data-srcset",
-      "data:image",
-      "data-ks-lazyload",
-      "data-url",
-      "data-ks-observersrc"
-    ];
-    lazyAttrs.forEach((attr) => {
-      var _a2, _b2, _c2;
-      let value = ((_a2 = el.dataset) == null ? void 0 : _a2[attr.replace("data-", "")]) || el.getAttribute(attr);
-      if (attr === "data-image" && value) {
-        try {
-          const data = JSON.parse(value);
-          value = data.src || data.url || data.original;
-        } catch {
-        }
-      }
-      if (value) {
-        if (attr.includes("srcset") || attr === "data-srcset") {
-          value = (_c2 = (_b2 = value.split(",")[0]) == null ? void 0 : _b2.trim()) == null ? void 0 : _c2.split(" ")[0];
-        }
-        const src = this.getImageSrc(value);
-        if (src) imagesByUrl.set(src, this.createImageInfo(src, "lazy", el));
-      }
-    });
+    for (const attribute of LAZY_IMAGE_ATTRIBUTES) {
+      const src = this.getImageSrc(getLazyImageValue(el, attribute));
+      if (src) imagesByUrl.set(src, this.createImageInfo(src, "lazy", el));
+    }
   }
   /**
    * 从 URL 中提取真实路径
@@ -1857,7 +1870,12 @@ class ImageSelector extends ResourceSelector {
   }
 }
 const CHECKBOX_SIZE = 18;
-const CHECKBOX_INSET = 3;
+const TOUCH_CHECKBOX_SIZE = 28;
+const MIN_CHECKBOX_SIZE = 18;
+const CHECKBOX_INSET = 6;
+const RESCAN_INTERVAL = 1500;
+const IMAGE_TARGET_SELECTOR = 'img, [role="img"], [style*="background" i], a[href]';
+const DOWNLOADER_CONTROL_IDS = /* @__PURE__ */ new Set(["id-panel", "id-floating-btn"]);
 const CONTROL_EVENTS = [
   "pointerdown",
   "pointerup",
@@ -1873,25 +1891,83 @@ const CONTROL_EVENTS = [
   "input",
   "change"
 ];
+const PAGE_LAYOUT_EVENTS = [
+  "load",
+  "error",
+  "toggle",
+  "click",
+  "pointerover",
+  "pointerout",
+  "focusin",
+  "focusout",
+  "transitionrun",
+  "transitionend",
+  "transitioncancel",
+  "animationstart",
+  "animationend",
+  "animationcancel"
+];
 const CHECKBOX_STYLE = `
-  input {
+  label {
     position: absolute;
+    display: block;
+  }
+  input, span {
+    position: absolute;
+    inset: 0;
     box-sizing: border-box;
+  }
+  input {
+    z-index: 1;
+    width: 100%;
+    height: 100%;
     margin: 0;
+    opacity: 0;
     pointer-events: auto;
     cursor: pointer;
     color-scheme: light;
-    accent-color: #1677ff;
   }
-  input:focus-visible {
-    outline: 2px solid #1677ff;
+  span {
+    inset: 0 0 auto auto;
+    width: ${CHECKBOX_SIZE}px;
+    height: ${CHECKBOX_SIZE}px;
+    display: grid;
+    place-items: center;
+    border: 2px solid #354058;
+    border-radius: 4px;
+    background: #fff;
+    box-shadow: 0 0 0 1px #fff, 0 1px 3px #0006;
+  }
+  input:hover + span {
+    border-color: #5147be;
+  }
+  input:checked + span {
+    border-color: #5147be;
+    background: #5147be;
+  }
+  input:checked + span::after {
+    content: '';
+    box-sizing: border-box;
+    width: 35%;
+    height: 60%;
+    border: solid #fff;
+    border-width: 0 2px 2px 0;
+    transform: translateY(-12%) rotate(45deg);
+  }
+  input:focus-visible + span {
+    outline: 2px solid #302780;
     outline-offset: 1px;
   }
+  @media (forced-colors: active) {
+    input { opacity: 1; }
+    input:focus-visible { outline: 2px solid Highlight; }
+    span { display: none; }
+  }
 `;
-function visitImages(node, visit) {
-  var _a2;
-  if (node.localName === "img") visit(node);
-  (_a2 = node.querySelectorAll) == null ? void 0 : _a2.call(node, "img").forEach(visit);
+function visitTargets(node, visit) {
+  var _a2, _b2;
+  if ((_a2 = node.matches) == null ? void 0 : _a2.call(node, IMAGE_TARGET_SELECTOR)) visit(node);
+  (_b2 = node.querySelectorAll) == null ? void 0 : _b2.call(node, IMAGE_TARGET_SELECTOR).forEach(visit);
 }
 function getClippingBounds(element, cache) {
   if (cache.has(element)) return cache.get(element);
@@ -1913,29 +1989,107 @@ function getClippingBounds(element, cache) {
   cache.set(element, bounds);
   return bounds;
 }
-function getCheckboxPosition(image, viewport, clipCache) {
-  if (image.checkVisibility) {
-    if (!image.checkVisibility({ opacityProperty: true, visibilityProperty: true })) return null;
-  } else if (window.getComputedStyle(image).visibility !== "visible") {
-    return null;
-  }
-  const rect = image.getBoundingClientRect();
-  let left = Math.max(viewport.left, rect.left);
-  let right = Math.min(viewport.right, rect.right);
-  let top = Math.max(viewport.top, rect.top);
-  let bottom = Math.min(viewport.bottom, rect.bottom);
+function intersectBounds(bounds, clip) {
+  return {
+    left: Math.max(bounds.left, clip.left),
+    right: Math.min(bounds.right, clip.right),
+    top: Math.max(bounds.top, clip.top),
+    bottom: Math.min(bounds.bottom, clip.bottom)
+  };
+}
+function clipImageBounds(image, bounds, clipCache) {
+  let clipped = bounds;
   for (let parent = image.parentElement; parent && parent !== document.documentElement; parent = parent.parentElement) {
     const clip = getClippingBounds(parent, clipCache);
-    if (!clip) continue;
-    left = Math.max(left, clip.left);
-    right = Math.min(right, clip.right);
-    top = Math.max(top, clip.top);
-    bottom = Math.min(bottom, clip.bottom);
+    if (clip && (clip.left > clipped.left || clip.right < clipped.right || clip.top > clipped.top || clip.bottom < clipped.bottom)) {
+      clipped = intersectBounds(clipped, clip);
+    }
   }
-  const size = Math.min(CHECKBOX_SIZE, right - left, bottom - top);
-  if (size < 1) return null;
-  const inset = Math.min(CHECKBOX_INSET, right - left - size, bottom - top - size);
-  return { left: right - inset - size, top: top + inset, size };
+  return clipped;
+}
+function canPlaceCheckbox(left, top, size, hitsImage) {
+  const right = left + size;
+  const bottom = top + size;
+  const sampleInset = 3;
+  return hitsImage(left + size / 2, top + size / 2) && hitsImage(left + sampleInset, top + sampleInset) && hitsImage(right - sampleInset, top + sampleInset) && hitsImage(left + sampleInset, bottom - sampleInset) && hitsImage(right - sampleInset, bottom - sampleInset);
+}
+function fitsInBounds(left, top, size, bounds) {
+  return left >= bounds.left && top >= bounds.top && left + size <= bounds.right && top + size <= bounds.bottom;
+}
+function canFitCheckbox(bounds) {
+  return bounds && bounds.right - bounds.left >= MIN_CHECKBOX_SIZE && bounds.bottom - bounds.top >= MIN_CHECKBOX_SIZE;
+}
+function isVisible(element) {
+  var _a2;
+  return ((_a2 = element.checkVisibility) == null ? void 0 : _a2.call(element, { checkOpacity: true, checkVisibilityCSS: true })) ?? window.getComputedStyle(element).visibility === "visible";
+}
+function getSelectionScope() {
+  const dialogs = document.querySelectorAll('dialog:modal, [aria-modal="true"]:not([aria-hidden="true"])');
+  for (let index = dialogs.length - 1; index >= 0; index--) {
+    const dialog = dialogs[index];
+    if (isVisible(dialog) && dialog.getClientRects().length) return dialog;
+  }
+  return null;
+}
+function isTransparent(style) {
+  return style.backgroundImage === "none" && style.backgroundColor === "rgba(0, 0, 0, 0)" && (!style.backdropFilter || style.backdropFilter === "none") && style.boxShadow === "none" && style.borderStyle === "none";
+}
+function getCheckboxPosition(image, imageRect, viewport, clipCache, maxSize, host) {
+  if (!isVisible(image)) return null;
+  const width = imageRect.right - imageRect.left;
+  const height = imageRect.bottom - imageRect.top;
+  const size = Math.min(maxSize, width, height);
+  if (size < MIN_CHECKBOX_SIZE) return null;
+  const left = imageRect.right - size - Math.min(CHECKBOX_INSET, width - size);
+  const top = imageRect.top + Math.min(CHECKBOX_INSET, height - size);
+  if (!fitsInBounds(left, top, size, viewport)) return null;
+  const parent = image.parentElement;
+  const link = image.closest("a[href]");
+  const transparentHits = /* @__PURE__ */ new Map();
+  const canSeeThrough = (hit) => {
+    if (transparentHits.has(hit)) return transparentHits.get(hit);
+    const sameLink = link == null ? void 0 : link.contains(hit);
+    const sibling = hit.parentElement === parent && parent !== document.body && parent !== document.documentElement;
+    let transparent = false;
+    if ((sameLink || sibling) && ["a", "div", "span"].includes(hit.localName) && !hit.textContent.trim()) {
+      const style = window.getComputedStyle(hit);
+      const rect = hit.getBoundingClientRect();
+      const inImage = rect.left >= imageRect.left - 1 && rect.top >= imageRect.top - 1 && rect.right <= imageRect.right + 1 && rect.bottom <= imageRect.bottom + 1;
+      if (inImage && style.position !== "fixed" && isTransparent(style)) {
+        transparent = ["::before", "::after"].every((pseudo) => {
+          const pseudoStyle = window.getComputedStyle(hit, pseudo);
+          return pseudoStyle.content === "none" || pseudoStyle.content === "normal" || pseudoStyle.content === '""' && isTransparent(pseudoStyle);
+        });
+      }
+    }
+    transparentHits.set(hit, transparent);
+    return transparent;
+  };
+  let wrapperCanExposeImage;
+  const hitsWrapper = (hit) => {
+    if (!(hit == null ? void 0 : hit.contains(image))) return false;
+    wrapperCanExposeImage ?? (wrapperCanExposeImage = window.getComputedStyle(image).pointerEvents === "none" && fitsInBounds(left, top, size, clipImageBounds(image, imageRect, clipCache)));
+    return wrapperCanExposeImage;
+  };
+  const hitsTarget = (hit) => {
+    if (hit === image) return true;
+    if (image.localName === "img" || !image.contains(hit)) return false;
+    const nestedImage = hit.closest('img, [role="img"]');
+    return !nestedImage || nestedImage === image || !image.contains(nestedImage);
+  };
+  const hitsImage = (x, y) => {
+    const top2 = document.elementFromPoint(x, y);
+    if (!top2) return false;
+    if (hitsTarget(top2) || hitsWrapper(top2)) return true;
+    if (top2 !== host && !canSeeThrough(top2)) return false;
+    for (const hit of document.elementsFromPoint(x, y)) {
+      if (hit === host) continue;
+      if (hitsTarget(hit) || hitsWrapper(hit)) return true;
+      if (!canSeeThrough(hit)) return false;
+    }
+    return false;
+  };
+  return canPlaceCheckbox(left, top, size, hitsImage) ? { left, top, size } : null;
 }
 class PageImageSelector {
   constructor({ isDownloaderUi, getSource, isSelected, onSelectionChange }) {
@@ -1948,16 +2102,28 @@ class PageImageSelector {
     this.controls = /* @__PURE__ */ new Map();
     this.host = null;
     this.frame = null;
+    this.rescanTimer = null;
+    this.recheckVisibility = false;
     this.scheduleRefresh = () => {
-      if (!this.host || this.frame !== null) return;
+      if (!this.host || document.hidden || this.frame !== null) return;
       this.frame = window.requestAnimationFrame(() => {
         this.frame = null;
-        this.refresh();
+        if (!document.hidden) this.refresh();
       });
+    };
+    this.rescan = () => {
+      if (!this.host || document.hidden) return;
+      const candidates = new Set(document.querySelectorAll(IMAGE_TARGET_SELECTOR));
+      for (const image of this.observedImages) {
+        if (!candidates.has(image) || this.isDownloaderUi(image)) this.unobserveImage(image);
+      }
+      for (const image of candidates) this.observeImage(image);
+      this.recheckVisibility = true;
+      this.scheduleRefresh();
     };
   }
   start() {
-    var _a2, _b2;
+    var _a2, _b2, _c2, _d2;
     if (this.host) return;
     const host = document.createElement("div");
     host.id = "id-page-image-overlay";
@@ -1971,6 +2137,7 @@ class PageImageSelector {
       z-index: 2147483645 !important;
     `;
     this.host = host;
+    this.coarsePointer = window.matchMedia("(any-pointer: coarse)");
     this.root = host.attachShadow({ mode: "open" });
     const style = document.createElement("style");
     style.textContent = CHECKBOX_STYLE;
@@ -1985,26 +2152,31 @@ class PageImageSelector {
     this.intersectionObserver = new IntersectionObserver((entries) => {
       for (const { target, isIntersecting } of entries) {
         if (!this.observedImages.has(target)) continue;
-        if (isIntersecting) {
-          this.visibleImages.add(target);
-          this.resizeObserver.observe(target);
-        } else {
-          this.visibleImages.delete(target);
-          this.resizeObserver.unobserve(target);
-        }
+        this.setInViewport(target, isIntersecting);
       }
       this.scheduleRefresh();
     });
-    visitImages(document, (image) => this.observeImage(image));
+    const observeTarget = (element) => this.observeImage(element);
     this.mutationObserver = new MutationObserver((mutations) => {
       let pageChanged = false;
       for (const { target, addedNodes, removedNodes, type } of mutations) {
         const element = target instanceof Element ? target : target.parentElement;
-        if (this.isDownloaderUi(element)) continue;
+        if (this.isDownloaderUi(element)) {
+          if (type === "attributes" && DOWNLOADER_CONTROL_IDS.has(element.id)) pageChanged = true;
+          continue;
+        }
         pageChanged = true;
+        if (type === "attributes") {
+          if (element.matches(IMAGE_TARGET_SELECTOR)) observeTarget(element);
+          else this.unobserveImage(element);
+        }
         if (type !== "childList") continue;
-        for (const node of addedNodes) visitImages(node, (image) => this.observeImage(image));
-        for (const node of removedNodes) visitImages(node, (image) => this.unobserveRemovedImage(image));
+        for (const node of addedNodes) visitTargets(node, observeTarget);
+        for (const node of removedNodes) {
+          visitTargets(node, (image) => {
+            if (!image.isConnected || this.isDownloaderUi(image)) this.unobserveImage(image);
+          });
+        }
       }
       if (pageChanged) this.scheduleRefresh();
     });
@@ -2018,25 +2190,47 @@ class PageImageSelector {
         "srcset",
         "sizes",
         "media",
-        "data-src",
-        "data-original",
-        "data-lazy",
+        "href",
+        ...LAZY_IMAGE_ATTRIBUTES,
+        "id",
         "class",
         "style",
         "hidden",
         "open",
+        "popover",
+        "inert",
         "width",
         "height",
-        "alt"
+        "alt",
+        "role",
+        "aria-label",
+        "title",
+        "aria-modal",
+        "aria-hidden",
+        "aria-expanded",
+        "data-state"
       ]
     });
     this.listeners = new AbortController();
     const options = { capture: true, passive: true, signal: this.listeners.signal };
     window.addEventListener("scroll", this.scheduleRefresh, options);
     window.addEventListener("resize", this.scheduleRefresh, options);
-    (_a2 = window.visualViewport) == null ? void 0 : _a2.addEventListener("scroll", this.scheduleRefresh, options);
-    (_b2 = window.visualViewport) == null ? void 0 : _b2.addEventListener("resize", this.scheduleRefresh, options);
-    document.addEventListener("load", this.scheduleRefresh, options);
+    window.addEventListener("popstate", this.scheduleRefresh, options);
+    (_a2 = window.navigation) == null ? void 0 : _a2.addEventListener("currententrychange", this.scheduleRefresh, options);
+    (_b2 = window.visualViewport) == null ? void 0 : _b2.addEventListener("scroll", this.scheduleRefresh, options);
+    (_c2 = window.visualViewport) == null ? void 0 : _c2.addEventListener("resize", this.scheduleRefresh, options);
+    this.coarsePointer.addEventListener("change", this.scheduleRefresh, options);
+    (_d2 = document.fonts) == null ? void 0 : _d2.addEventListener("loadingdone", this.scheduleRefresh, options);
+    document.addEventListener("visibilitychange", this.rescan, options);
+    const onPageEvent = (event) => {
+      const { target } = event;
+      if (!this.isDownloaderUi(target) || DOWNLOADER_CONTROL_IDS.has(target.id)) this.scheduleRefresh();
+    };
+    for (const type of PAGE_LAYOUT_EVENTS) {
+      document.addEventListener(type, onPageEvent, options);
+    }
+    this.rescanTimer = window.setInterval(this.rescan, RESCAN_INTERVAL);
+    this.rescan();
   }
   stop() {
     if (!this.host) return;
@@ -2045,30 +2239,45 @@ class PageImageSelector {
     this.resizeObserver.disconnect();
     this.mutationObserver.disconnect();
     if (this.frame !== null) window.cancelAnimationFrame(this.frame);
+    window.clearInterval(this.rescanTimer);
     this.host.remove();
     this.host = null;
     this.root = null;
     this.frame = null;
+    this.rescanTimer = null;
+    this.recheckVisibility = false;
     this.observedImages.clear();
     this.visibleImages.clear();
     this.controls.clear();
   }
   observeImage(image) {
-    if (this.observedImages.has(image) || this.isDownloaderUi(image)) return;
+    if (this.observedImages.has(image) || image.ownerDocument !== document || !image.isConnected || this.isDownloaderUi(image)) return;
     this.observedImages.add(image);
     this.intersectionObserver.observe(image);
   }
-  unobserveRemovedImage(image) {
-    if (image.isConnected && !this.isDownloaderUi(image)) return;
+  unobserveImage(image) {
     if (!this.observedImages.delete(image)) return;
-    this.visibleImages.delete(image);
     this.intersectionObserver.unobserve(image);
-    this.resizeObserver.unobserve(image);
+    this.setInViewport(image, false);
+  }
+  setInViewport(image, visible) {
+    if (this.visibleImages.has(image) === visible) return;
+    if (visible) {
+      this.visibleImages.add(image);
+      this.resizeObserver.observe(image);
+    } else {
+      this.visibleImages.delete(image);
+      this.resizeObserver.unobserve(image);
+    }
   }
   syncSelection() {
-    for (const { input, src } of this.controls.values()) {
-      input.checked = this.isSelected(src);
+    for (const control of this.controls.values()) {
+      this.syncControlSelection(control);
     }
+  }
+  syncControlSelection({ input, src }) {
+    const checked = this.isSelected(src);
+    if (input.checked !== checked) input.checked = checked;
   }
   refresh() {
     var _a2;
@@ -2082,46 +2291,72 @@ class PageImageSelector {
       right: left + ((visualViewport == null ? void 0 : visualViewport.width) ?? root.clientWidth),
       bottom: top + ((visualViewport == null ? void 0 : visualViewport.height) ?? root.clientHeight)
     };
+    const maxSize = this.coarsePointer.matches ? TOUCH_CHECKBOX_SIZE : CHECKBOX_SIZE;
+    const scope = getSelectionScope();
+    const recheckVisibility = this.recheckVisibility;
+    this.recheckVisibility = false;
     const clipCache = /* @__PURE__ */ new Map();
     const placements = /* @__PURE__ */ new Map();
-    for (const image of this.visibleImages) {
+    const candidates = recheckVisibility ? this.observedImages : this.visibleImages;
+    for (const image of candidates) {
       if (!image.isConnected) continue;
-      const position = getCheckboxPosition(image, viewport, clipCache);
-      const src = position && this.getSource(image);
-      if (src) placements.set(image, { ...position, src });
+      const bounds = image.getBoundingClientRect();
+      const inViewport = canFitCheckbox(intersectBounds(bounds, viewport));
+      if (recheckVisibility) this.setInViewport(image, inViewport);
+      if (!inViewport || scope && !scope.contains(image)) continue;
+      const src = this.getSource(image);
+      if (!src) continue;
+      const position = getCheckboxPosition(image, bounds, viewport, clipCache, maxSize, this.host);
+      if (!position) continue;
+      const alt = (_a2 = image.alt || image.getAttribute("aria-label") || image.title) == null ? void 0 : _a2.trim();
+      const name = alt ? `选择图片：${alt}` : "选择图片";
+      placements.set(image, { ...position, src, name });
     }
-    for (const [image, { input }] of this.controls) {
+    for (const [image, { label }] of this.controls) {
       if (placements.has(image)) continue;
-      input.remove();
+      label.remove();
       this.controls.delete(image);
     }
-    for (const [image, { left: left2, top: top2, size, src }] of placements) {
+    for (const [image, { left: left2, top: top2, size, src, name }] of placements) {
       const control = this.controls.get(image) ?? this.createControl(image);
       control.src = src;
-      const { input } = control;
-      input.setAttribute("aria-label", ((_a2 = image.alt) == null ? void 0 : _a2.trim()) ? `选择图片：${image.alt.trim()}` : "选择图片");
-      input.checked = this.isSelected(src);
-      input.style.left = `${left2}px`;
-      input.style.top = `${top2}px`;
-      input.style.width = `${size}px`;
-      input.style.height = `${size}px`;
+      const { input, label } = control;
+      if (control.name !== name) {
+        input.setAttribute("aria-label", name);
+        control.name = name;
+      }
+      this.syncControlSelection(control);
+      if (control.left !== left2) label.style.left = `${left2}px`;
+      if (control.top !== top2) label.style.top = `${top2}px`;
+      if (control.size !== size) {
+        label.style.width = `${size}px`;
+        label.style.height = `${size}px`;
+      }
+      control.left = left2;
+      control.top = top2;
+      control.size = size;
     }
   }
   createControl(image) {
+    const label = document.createElement("label");
     const input = document.createElement("input");
     input.type = "checkbox";
-    const control = { input, src: "" };
+    const indicator = document.createElement("span");
+    indicator.setAttribute("aria-hidden", "true");
+    label.append(input, indicator);
+    const control = { label, input, src: "" };
     input.addEventListener("change", () => {
+      if (this.controls.get(image) !== control) return;
       const currentSrc = image.isConnected ? this.getSource(image) : null;
       if (!currentSrc || currentSrc !== control.src) {
-        this.syncSelection();
+        this.syncControlSelection(control);
         this.scheduleRefresh();
         return;
       }
       this.onSelectionChange(currentSrc, input.checked);
     });
     this.controls.set(image, control);
-    this.root.append(input);
+    this.root.append(label);
     return control;
   }
 }
@@ -3380,7 +3615,7 @@ function createToolbar() {
     <div class="id-toolbar-settings">
       <div class="id-toolbar-modes" role="group" aria-label="图片模式">
         ${renderSwitch("id-auto-capture-toggle", "自动捕获", "开启后会在滚动和页面变化时持续累计图片")}
-        ${renderSwitch("id-page-selection-toggle", "网页选图", "在网页图片右上角显示复选框")}
+        ${renderSwitch("id-page-selection-toggle", "网页选图", "在网页可见图片上显示复选框")}
         ${renderSwitch("id-gif-quality-toggle", "动图清晰模式", "清晰下载速度更慢，体积更大", true)}
       </div>
       <div class="id-toolbar-file">
@@ -3815,6 +4050,7 @@ const SHORTCUT_KEY = "i";
 const DOWNLOADED_HISTORY_KEY = (_b = (_a = config.imageDownloader) == null ? void 0 : _a.storageKeys) == null ? void 0 : _b.downloadHistory;
 const GIF_QUALITY_MODE_KEY = (_d = (_c = config.imageDownloader) == null ? void 0 : _c.storageKeys) == null ? void 0 : _d.gifQualityMode;
 const SIZE_FILTER_KEY = (_f = (_e = config.imageDownloader) == null ? void 0 : _e.storageKeys) == null ? void 0 : _f.sizeFilter;
+const PAGE_SELECTION_ENABLED_KEY = (_h = (_g = config.imageDownloader) == null ? void 0 : _g.storageKeys) == null ? void 0 : _h.pageSelectionEnabled;
 function normalizeGifQualityMode(mode) {
   return mode === "low" ? "low" : "high";
 }
@@ -3921,6 +4157,7 @@ function normalizeGifQualityMode(mode) {
     const captureBtn = panel.querySelector("#id-capture");
     const autoCaptureToggle = panel.querySelector("#id-auto-capture-toggle");
     const pageSelectionToggle = panel.querySelector("#id-page-selection-toggle");
+    pageSelectionToggle.disabled = true;
     const prefixInput = panel.querySelector("#id-prefix");
     const gifQualityToggle = panel.querySelector("#id-gif-quality-toggle");
     const minWidthInput = panel.querySelector("#id-min-width");
@@ -3997,7 +4234,7 @@ function normalizeGifQualityMode(mode) {
     const pageImageSelector = new PageImageSelector({
       isDownloaderUi: (element) => imageCapture.isDownloaderUiElement(element),
       getSource: (element) => {
-        const src = imageCapture.getImageElementSrc(element);
+        const src = element.localName === "img" ? imageCapture.getImageElementSrc(element) : imageCapture.getBackgroundImageSrc(element);
         return imageCapture.isValidImage(src) ? src : null;
       },
       isSelected: (src) => downloadSelection.has(getImageDedupKey(src)),
@@ -4011,13 +4248,30 @@ function normalizeGifQualityMode(mode) {
         if (!imageSelector.setImageSelected(key, checked)) updateDownloadButton();
       }
     });
-    pageSelectionToggle.addEventListener("change", () => {
+    function syncPageSelectionMode() {
       if (pageSelectionToggle.checked) {
         pageImageSelector.start();
       } else {
         pageImageSelector.stop();
       }
+    }
+    try {
+      pageSelectionToggle.checked = await getItem(PAGE_SELECTION_ENABLED_KEY, false) === true;
+    } catch (error) {
+      pageSelectionToggle.checked = false;
+      logger.warn("读取网页选图设置失败", error);
+    }
+    syncPageSelectionMode();
+    pageSelectionToggle.addEventListener("change", async () => {
+      syncPageSelectionMode();
+      try {
+        await setItem(PAGE_SELECTION_ENABLED_KEY, pageSelectionToggle.checked);
+      } catch (error) {
+        logger.warn("保存网页选图设置失败", error);
+        statusText.textContent = "保存网页选图设置失败";
+      }
     });
+    pageSelectionToggle.disabled = false;
     function syncSizeFilterControls() {
       for (const [key, input] of Object.entries(sizeInputs)) {
         input.value = sizeFilter[key] ?? "";
@@ -4204,6 +4458,9 @@ function normalizeGifQualityMode(mode) {
         filterInputTimer = null;
       }
       try {
+        await setItem(PAGE_SELECTION_ENABLED_KEY, false);
+        pageSelectionToggle.checked = false;
+        syncPageSelectionMode();
         await setItem(DOWNLOADED_HISTORY_KEY, []);
         sizeFilter = { ...DEFAULT_SIZE_FILTER };
         await setItem(SIZE_FILTER_KEY, sizeFilter);
