@@ -1,7 +1,15 @@
 import { addStyle } from './ui/dom.js';
 import { config } from './runtime/config.js';
 import { logger } from './runtime/logger.js';
-import { getItem, setItem } from './runtime/storage.js';
+import {
+  clearLegacyScopedSettings,
+  getItem,
+  getResetGeneration,
+  getScopedStorageKeys,
+  resetStorage,
+  setItem,
+  watchStorageReset,
+} from './runtime/storage.js';
 import { createRateLimiter } from './runtime/rateLimit.js';
 
 function isTopWindow() {
@@ -19,7 +27,7 @@ function isTopWindow() {
 
 export const USERSCRIPT_HEADER = `// @name         Image Downloader
 // @namespace    http://tampermonkey.net/
-// @version      1.2.8
+// @version      1.2.9
 // @description  图片批量下载器 - 捕获页面图片并支持批量下载
 // @match        https://*/*
 // @match        http://*/*
@@ -28,6 +36,9 @@ export const USERSCRIPT_HEADER = `// @name         Image Downloader
 // @grant        GM_setValue
 // @grant        GM_getValue
 // @grant        GM_listValues
+// @grant        GM_deleteValue
+// @grant        GM_addValueChangeListener
+// @grant        window.onurlchange
 // @grant        GM_download`;
 
 // 注入样式
@@ -37,14 +48,14 @@ if (isTopWindow()) {
 }
 
 // 加载各个模块
-import { initFloatingButton, showPanel, hidePanel, togglePanel } from './ui/floatingButton.js';
+import { initFloatingButton, resetFloatingButtonPosition, showPanel, hidePanel, togglePanel } from './ui/floatingButton.js';
 import { ImageCapture } from './images/imageCapture.js';
 import { ImageSelector } from './ui/imageSelector.js';
 import { DEFAULT_CHECKBOX_SIZE, normalizeCheckboxSize, PageImageSelector } from './ui/pageImageSelector.js';
 import { getImageDedupKey } from './images/imageUrl.js';
 import { getNestedImageRoot } from './images/imageSources.js';
 import { BatchDownloader } from './images/batchDownloader.js';
-import { createPanel } from './ui/panel.js';
+import { createPanel, resetPanelLayout } from './ui/panel.js';
 import { getActiveEnhancerName, getEnhancerDisplayName } from './images/imageEnhancers.js';
 import { ImageCollection, sortImagesByDomPath } from './images/imageCollection.js';
 import { AutoCaptureController } from './images/autoCapture.js';
@@ -63,12 +74,7 @@ const DOWNLOADED_HISTORY_KEY =
   config.imageDownloader?.storageKeys?.downloadHistory || 'imageDownloader_download_history';
 const GIF_QUALITY_MODE_KEY =
   config.imageDownloader?.storageKeys?.gifQualityMode || 'imageDownloader_gif_quality_mode';
-const SIZE_FILTER_KEY =
-  config.imageDownloader?.storageKeys?.sizeFilter || 'imageDownloader_size_filter';
-const PAGE_SELECTION_ENABLED_KEY =
-  config.imageDownloader?.storageKeys?.pageSelectionEnabled || 'imageDownloader_page_selection_enabled';
 const DEEP_CAPTURE_KEY = config.imageDownloader.storageKeys.deepCapture;
-const PAGE_CHECKBOX_SIZE_KEY = config.imageDownloader.storageKeys.pageCheckboxSize;
 
 function normalizeGifQualityMode(mode) {
   return mode === 'low' ? 'low' : 'high';
@@ -96,7 +102,7 @@ function normalizeGifQualityMode(mode) {
   let sizeFilter = { ...DEFAULT_SIZE_FILTER };
   let activeDownloads = 0;
   let latestDownloadId = 0;
-  const imageCapture = new ImageCapture();
+  let imageCapture = new ImageCapture();
   const imageCollection = new ImageCollection();
 
   function updateDownloadedCount(downloadedCountText) {
@@ -115,9 +121,10 @@ function normalizeGifQualityMode(mode) {
     return null;
   }
 
-  async function loadDownloadHistory(downloadedCountText) {
+  function loadDownloadHistory(downloadedCountText, generation) {
+    downloadHistory.length = 0;
     try {
-      const storedHistory = await getItem(DOWNLOADED_HISTORY_KEY, []);
+      const storedHistory = getItem(DOWNLOADED_HISTORY_KEY, [], generation);
 
       if (Array.isArray(storedHistory)) {
         storedHistory.forEach((record) => {
@@ -136,10 +143,11 @@ function normalizeGifQualityMode(mode) {
     }
   }
 
-  async function saveDownloadHistory() {
+  function saveDownloadHistory(generation) {
     try {
-      await setItem(DOWNLOADED_HISTORY_KEY, downloadHistory);
-      logger.debug('下载历史已保存', { count: downloadHistory.length });
+      if (setItem(DOWNLOADED_HISTORY_KEY, downloadHistory, generation)) {
+        logger.debug('下载历史已保存', { count: downloadHistory.length });
+      }
     } catch (error) {
       logger.error('保存下载历史失败', error);
     }
@@ -169,6 +177,14 @@ function normalizeGifQualityMode(mode) {
   async function init() {
     logger.info('imageDownloader 初始化开始', { logLevel: config.logLevel });
 
+  try {
+    clearLegacyScopedSettings();
+  } catch (error) {
+    logger.warn('清除旧版全局设置失败', error);
+  }
+  let storageGeneration = getResetGeneration();
+  let scopedKeys = getScopedStorageKeys(window.location);
+
   // 创建面板
   const panel = createPanel();
 
@@ -185,7 +201,7 @@ function normalizeGifQualityMode(mode) {
   }
 
   // 初始化悬浮按钮
-  initFloatingButton({
+  const floatingButton = initFloatingButton({
     onToggle: togglePanel,
   });
 
@@ -197,7 +213,7 @@ function normalizeGifQualityMode(mode) {
   const selectAllBtn = panel.querySelector('#id-select-all');
   const selectNoneBtn = panel.querySelector('#id-select-none');
   const downloadBtn = panel.querySelector('#id-download');
-  const clearStorageBtn = panel.querySelector('#id-clear-storage');
+  const resetScriptBtn = panel.querySelector('#id-reset-script');
   const clearCapturedBtn = panel.querySelector('#id-clear-captured');
   const captureBtn = panel.querySelector('#id-capture');
   const autoCaptureToggle = panel.querySelector('#id-auto-capture-toggle');
@@ -205,9 +221,6 @@ function normalizeGifQualityMode(mode) {
   const pageSelectionToggle = panel.querySelector('#id-page-selection-toggle');
   const pageCheckboxSizeInput = panel.querySelector('#id-page-checkbox-size');
   const pageCheckboxSizeValue = panel.querySelector('#id-page-checkbox-size-value');
-  deepCaptureToggle.disabled = true;
-  pageSelectionToggle.disabled = true;
-  pageCheckboxSizeInput.disabled = true;
   const prefixInput = panel.querySelector('#id-prefix');
   const gifQualityToggle = panel.querySelector('#id-gif-quality-toggle');
   const minWidthInput = panel.querySelector('#id-min-width');
@@ -231,45 +244,6 @@ function normalizeGifQualityMode(mode) {
   const pendingDimensions = new Set();
   const scheduleDimensionRender = createRateLimiter(renderDimensionUpdates, { wait: 250, maxWait: 1000 });
 
-  await loadDownloadHistory(downloadedCountText);
-
-  try {
-    const storedFilter = await getItem(SIZE_FILTER_KEY, DEFAULT_SIZE_FILTER);
-    sizeFilter = normalizeStoredSizeFilter(storedFilter);
-  } catch (error) {
-    logger.warn('读取尺寸筛选设置失败，使用默认设置', error);
-    sizeFilter = { ...DEFAULT_SIZE_FILTER };
-  }
-
-  syncSizeFilterControls();
-
-  try {
-    const storedMode = normalizeGifQualityMode(await getItem(GIF_QUALITY_MODE_KEY, 'high'));
-    useHighQualityGif = storedMode !== 'low';
-  } catch (error) {
-    logger.warn('读取 GIF 画质模式失败，使用默认清晰模式', error);
-    useHighQualityGif = true;
-  }
-
-  if (gifQualityToggle) {
-    gifQualityToggle.checked = useHighQualityGif;
-    gifQualityToggle.addEventListener('change', async () => {
-      useHighQualityGif = Boolean(gifQualityToggle.checked);
-
-      try {
-        await setItem(GIF_QUALITY_MODE_KEY, useHighQualityGif ? 'high' : 'low');
-      } catch (error) {
-        logger.warn('保存 GIF 画质模式失败', error);
-      }
-
-      statusText.textContent = useHighQualityGif
-        ? '动态图画质：清晰（更慢、更大）'
-        : '动态图画质：标准（更快、更小）';
-    });
-  }
-
-  let imageSelector = null;
-
   const dimensionResolver = new ImageDimensionResolver({
     concurrency: 4,
     timeout: 15000,
@@ -279,7 +253,7 @@ function normalizeGifQualityMode(mode) {
   });
 
   // 初始化图片选择器
-  imageSelector = new ImageSelector({
+  const imageSelector = new ImageSelector({
     grid,
     onSelectionChange: (selected, { source } = {}) => {
       if (source === 'render') return;
@@ -348,59 +322,83 @@ function normalizeGifQualityMode(mode) {
     return size;
   }
 
-  async function loadPageSetting(key, defaultValue) {
+  function readSetting(key, defaultValue) {
     try {
-      return await getItem(key, defaultValue);
+      return getItem(key, defaultValue, storageGeneration);
     } catch (error) {
-      logger.warn('读取网页图片设置失败', error);
+      logger.warn('读取图片下载器设置失败，使用默认设置', error);
       return defaultValue;
     }
   }
 
-  syncDeepCaptureMode((await loadPageSetting(DEEP_CAPTURE_KEY, false)) === true);
-  syncPageCheckboxSize(await loadPageSetting(PAGE_CHECKBOX_SIZE_KEY, DEFAULT_CHECKBOX_SIZE));
-  deepCaptureToggle.addEventListener('change', async () => {
+  function saveSetting(key, value, errorMessage) {
+    try {
+      if (setItem(key, value, storageGeneration)) return true;
+      syncStorageReset();
+    } catch (error) {
+      logger.warn(errorMessage, error);
+      statusText.textContent = errorMessage;
+    }
+    return false;
+  }
+
+  function loadPageSettings(keys = getScopedStorageKeys(window.location)) {
+    scopedKeys = keys;
+    syncPageCheckboxSize(readSetting(scopedKeys.pageCheckboxSize, DEFAULT_CHECKBOX_SIZE));
+    pageSelectionToggle.checked = readSetting(scopedKeys.pageSelectionEnabled, false) === true;
+    syncPageSelectionMode();
+    pageImageSelector.rescan();
+  }
+
+  function syncPageScope() {
+    if (syncStorageReset()) return true;
+    const nextKeys = getScopedStorageKeys(window.location);
+    if (nextKeys.pageSelectionEnabled === scopedKeys.pageSelectionEnabled) return false;
+    loadPageSettings(nextKeys);
+    return true;
+  }
+
+  function loadStoredSettings() {
+    const keys = getScopedStorageKeys(window.location);
+    loadDownloadHistory(downloadedCountText, storageGeneration);
+    sizeFilter = normalizeStoredSizeFilter(readSetting(keys.sizeFilter, DEFAULT_SIZE_FILTER));
+    syncSizeFilterControls();
+    showSizeFilterErrors();
+    useHighQualityGif = normalizeGifQualityMode(readSetting(GIF_QUALITY_MODE_KEY, 'high')) === 'high';
+    gifQualityToggle.checked = useHighQualityGif;
+    syncDeepCaptureMode(readSetting(DEEP_CAPTURE_KEY, false) === true);
+    loadPageSettings(keys);
+  }
+
+  gifQualityToggle.addEventListener('change', () => {
+    if (syncStorageReset()) return;
+    useHighQualityGif = gifQualityToggle.checked;
+    if (saveSetting(GIF_QUALITY_MODE_KEY, useHighQualityGif ? 'high' : 'low', '保存动图画质失败')) {
+      statusText.textContent = useHighQualityGif
+        ? '动态图画质：清晰（更慢、更大）'
+        : '动态图画质：标准（更快、更小）';
+    }
+  });
+  deepCaptureToggle.addEventListener('change', () => {
+    if (syncStorageReset()) return;
     const enabled = deepCaptureToggle.checked;
     syncDeepCaptureMode(enabled);
-    try {
-      await setItem(DEEP_CAPTURE_KEY, enabled);
-    } catch (error) {
-      logger.warn('保存深度捕捉设置失败', error);
-      statusText.textContent = '保存深度捕捉设置失败';
-    }
+    saveSetting(DEEP_CAPTURE_KEY, enabled, '保存深度捕捉设置失败');
   });
   pageCheckboxSizeInput.addEventListener('input', () => {
+    if (syncPageScope()) return;
     syncPageCheckboxSize(pageCheckboxSizeInput.valueAsNumber, { immediate: false });
   });
-  pageCheckboxSizeInput.addEventListener('change', async () => {
+  pageCheckboxSizeInput.addEventListener('change', () => {
+    if (syncPageScope()) return;
     const size = syncPageCheckboxSize(pageCheckboxSizeInput.valueAsNumber);
-    try {
-      await setItem(PAGE_CHECKBOX_SIZE_KEY, size);
-    } catch (error) {
-      logger.warn('保存复选框大小失败', error);
-      statusText.textContent = '保存复选框大小失败';
-    }
+    saveSetting(scopedKeys.pageCheckboxSize, size, '保存复选框大小失败');
   });
-  deepCaptureToggle.disabled = false;
-  pageCheckboxSizeInput.disabled = false;
-
-  try {
-    pageSelectionToggle.checked = (await getItem(PAGE_SELECTION_ENABLED_KEY, false)) === true;
-  } catch (error) {
-    pageSelectionToggle.checked = false;
-    logger.warn('读取网页选图设置失败', error);
-  }
-  syncPageSelectionMode();
-  pageSelectionToggle.addEventListener('change', async () => {
+  pageSelectionToggle.addEventListener('change', () => {
+    if (syncPageScope()) return;
     syncPageSelectionMode();
-    try {
-      await setItem(PAGE_SELECTION_ENABLED_KEY, pageSelectionToggle.checked);
-    } catch (error) {
-      logger.warn('保存网页选图设置失败', error);
-      statusText.textContent = '保存网页选图设置失败';
-    }
+    saveSetting(scopedKeys.pageSelectionEnabled, pageSelectionToggle.checked, '保存网页选图设置失败');
   });
-  pageSelectionToggle.disabled = false;
 
   function syncSizeFilterControls() {
     for (const [key, input] of Object.entries(sizeInputs)) {
@@ -428,14 +426,6 @@ function normalizeGifQualityMode(mode) {
     const message = Object.values(errors)[0] || '';
     sizeFilterError.textContent = message;
     sizeFilterError.classList.toggle('is-visible', Boolean(message));
-  }
-
-  async function saveSizeFilter() {
-    try {
-      await setItem(SIZE_FILTER_KEY, sizeFilter);
-    } catch (error) {
-      logger.warn('保存尺寸筛选设置失败', error);
-    }
   }
 
   function getPanelImages() {
@@ -498,6 +488,7 @@ function normalizeGifQualityMode(mode) {
   }
 
   function applySizeFilterFromControls() {
+    if (syncStorageReset()) return false;
     const validation = validateSizeFilter(readSizeFilterControls());
     if (!validation.valid) {
       showSizeFilterErrors(validation.errors);
@@ -507,18 +498,18 @@ function normalizeGifQualityMode(mode) {
     showSizeFilterErrors();
     sizeFilter = validation.settings;
     renderFilteredImages();
-    saveSizeFilter();
-    return true;
+    return saveSetting(scopedKeys.sizeFilter, sizeFilter, '保存尺寸筛选设置失败');
   }
 
   function resetSizeFilter() {
+    if (syncStorageReset()) return;
     scheduleSizeFilter.cancel();
 
     sizeFilter = { ...DEFAULT_SIZE_FILTER };
     syncSizeFilterControls();
     showSizeFilterErrors();
     renderFilteredImages();
-    saveSizeFilter();
+    saveSetting(scopedKeys.sizeFilter, sizeFilter, '保存尺寸筛选设置失败');
   }
 
   function scanAndUpdate({ replace = false, source = 'manual' } = {}) {
@@ -595,6 +586,7 @@ function normalizeGifQualityMode(mode) {
   resetSizeFilterBtn.addEventListener('click', resetSizeFilter);
 
   autoCaptureToggle.addEventListener('change', () => {
+    if (syncStorageReset()) return;
     if (autoCaptureToggle.checked) {
       statusText.textContent = `自动捕获中：累计 ${imageCollection.size} 张`;
       autoCaptureController.start();
@@ -617,52 +609,64 @@ function normalizeGifQualityMode(mode) {
     imageSelector.selectNone();
   });
 
-  clearCapturedBtn.addEventListener('click', () => {
+  function clearCapturedImages() {
     scheduleManualCapture.cancel();
     dimensionResolver.reset();
     imageCollection.clear();
     currentImages = [];
     selectedImages.clear();
     renderFilteredImages({ preserveScroll: false });
+  }
+
+  clearCapturedBtn.addEventListener('click', () => {
+    clearCapturedImages();
     statusText.textContent = autoCaptureController.active
       ? '已清空捕获，自动捕获将继续累计'
       : '已清空捕获图片';
     logger.info('已清空当前捕获图片');
   });
 
-  clearStorageBtn.addEventListener('click', async () => {
-    const confirmed = window.confirm('确认清除当前脚本的存储记录吗？');
-    if (!confirmed) return;
-
-    downloadHistory.length = 0;
-
+  function syncStorageReset(generation = getResetGeneration()) {
+    if (generation === storageGeneration) return false;
+    storageGeneration = generation;
     scheduleSizeFilter.cancel();
+    autoCaptureController.stop();
+    autoCaptureToggle.checked = false;
+    pageImageSelector.stop();
+    imageCapture.onImageFormatChanged = null;
+    imageCapture = new ImageCapture();
+    imageCapture.onImageFormatChanged = pageImageSelector.scheduleFormatUpdate;
+    activeDownloads = 0;
+    prefixInput.value = '';
+    clearCapturedImages();
+    loadStoredSettings();
+    updateSizeFilterSummary();
+    resetPanelLayout(panel);
+    resetFloatingButtonPosition(floatingButton);
+    statusText.textContent = '已重置图片下载器';
+    return true;
+  }
 
+  resetScriptBtn.addEventListener('click', () => {
+    const confirmed = window.confirm('确定重置图片下载器？这将清除所有网站和页面的设置及下载历史。');
+    if (!confirmed) return;
     try {
-      await setItem(PAGE_SELECTION_ENABLED_KEY, false);
-      pageSelectionToggle.checked = false;
-      syncPageSelectionMode();
-      await setItem(DEEP_CAPTURE_KEY, false);
-      syncDeepCaptureMode(false);
-      await setItem(PAGE_CHECKBOX_SIZE_KEY, DEFAULT_CHECKBOX_SIZE);
-      syncPageCheckboxSize(DEFAULT_CHECKBOX_SIZE);
-      await setItem(DOWNLOADED_HISTORY_KEY, []);
-      sizeFilter = { ...DEFAULT_SIZE_FILTER };
-      await setItem(SIZE_FILTER_KEY, sizeFilter);
-      syncSizeFilterControls();
-      showSizeFilterErrors();
-      renderFilteredImages();
-      updateDownloadedCount(downloadedCountText);
-      statusText.textContent = '存储已清除';
-      logger.info('图片脚本存储已清除');
+      const errors = resetStorage();
+      syncStorageReset();
+      if (errors.length) {
+        showPanel();
+        statusText.textContent = '已恢复默认设置，部分旧记录未清除，请重试';
+        logger.error('清除旧记录失败', errors);
+      }
     } catch (error) {
-      statusText.textContent = '清除存储失败';
-      logger.error('清除图片脚本存储失败', error);
+      statusText.textContent = '重置失败，请重试';
+      logger.error('重置图片下载器失败', error);
     }
   });
 
   // 下载
   downloadBtn.addEventListener('click', () => {
+    if (syncStorageReset()) return;
     if (selectedImages.size === 0) {
       alert('请先选择要下载的图片');
       return;
@@ -676,17 +680,21 @@ function normalizeGifQualityMode(mode) {
       prefix,
     });
     activeDownloads++;
+    const downloadGeneration = storageGeneration;
     const downloadId = ++latestDownloadId;
     const showProgress = createRateLimiter((current, total) => {
-      if (downloadId === latestDownloadId) statusText.textContent = `下载中: ${current}/${total}`;
+      if (downloadGeneration === storageGeneration && downloadId === latestDownloadId) {
+        statusText.textContent = `下载中: ${current}/${total}`;
+      }
     }, { wait: 250, maxWait: 1000, leading: true });
 
     const downloader = new BatchDownloader({
       prefix,
       animatedGifHighQuality: useHighQualityGif,
       onProgress: showProgress,
-      onComplete: async (success, failed, successUrls = []) => {
+      onComplete: (success, failed, successUrls = []) => {
         showProgress.cancel();
+        if (downloadGeneration !== storageGeneration || syncStorageReset()) return;
         activeDownloads--;
         if (downloadId === latestDownloadId) statusText.textContent = `完成: 成功 ${success}, 失败 ${failed}`;
 
@@ -702,7 +710,7 @@ function normalizeGifQualityMode(mode) {
           });
 
           updateDownloadedCount(downloadedCountText);
-          await saveDownloadHistory();
+          saveDownloadHistory(downloadGeneration);
         }
 
         logger.info('下载流程完成', {
@@ -736,6 +744,12 @@ function normalizeGifQualityMode(mode) {
     return `${month}${day}${hours}${minutes}`;
   }
 
+  loadStoredSettings();
+  watchStorageReset(syncStorageReset);
+  syncStorageReset();
+  if (window.onurlchange === null) window.addEventListener('urlchange', syncPageScope);
+  window.addEventListener('popstate', syncPageScope);
+  window.addEventListener('pageshow', syncPageScope);
   updateDownloadButton();
   updateSizeFilterSummary();
   logger.info('imageDownloader 初始化完成', {

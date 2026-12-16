@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Image Downloader
 // @namespace    http://tampermonkey.net/
-// @version      1.2.8
+// @version      1.2.9
 // @description  图片批量下载器 - 捕获页面图片并支持批量下载
 // @match        https://*/*
 // @match        http://*/*
@@ -10,10 +10,13 @@
 // @grant        GM_setValue
 // @grant        GM_getValue
 // @grant        GM_listValues
+// @grant        GM_deleteValue
+// @grant        GM_addValueChangeListener
+// @grant        window.onurlchange
 // @grant        GM_download
 // ==/UserScript==
 
-var _a, _b, _c, _d, _e, _f, _g, _h;
+var _a, _b, _c, _d;
 function createElement(tag, attrs = {}, html = "", text = "") {
   const element = document.createElement(tag);
   for (const [key, value] of Object.entries(attrs)) {
@@ -100,23 +103,65 @@ const logger = {
   warn: (msg, ...args) => log("warn", msg, ...args),
   error: (msg, ...args) => log("error", msg, ...args)
 };
-async function setItem(key, value) {
-  return new Promise((resolve) => {
-    const serialized = JSON.stringify(value);
-    GM_setValue(getStorageKey(key), serialized);
-    resolve();
-  });
+const resetKey = getStorageKey("imageDownloader_reset_generation");
+const { sizeFilter, pageSelectionEnabled, pageCheckboxSize } = config.imageDownloader.storageKeys;
+function getScopedStorageKeys({ origin, pathname, hostname }) {
+  const page = encodeURIComponent(origin + pathname);
+  return {
+    sizeFilter: `${sizeFilter}:host:${encodeURIComponent(hostname)}`,
+    pageSelectionEnabled: `${pageSelectionEnabled}:page:${page}`,
+    pageCheckboxSize: `${pageCheckboxSize}:page:${page}`
+  };
 }
-async function getItem(key, defaultValue = null) {
-  const value = await GM_getValue(getStorageKey(key));
-  if (value === void 0) {
-    return defaultValue;
+function clearLegacyScopedSettings() {
+  for (const key of [sizeFilter, pageSelectionEnabled, pageCheckboxSize].map(getStorageKey)) {
+    if (GM_getValue(key) !== void 0) GM_deleteValue(key);
   }
+}
+function getResetGeneration() {
+  return GM_getValue(resetKey, "");
+}
+function getVersionedKey(key, generation) {
+  return getStorageKey(generation ? `generation:${generation}:${key}` : key);
+}
+function getItem(key, defaultValue, generation) {
+  const value = GM_getValue(getVersionedKey(key, generation));
+  if (value === void 0) return defaultValue;
   try {
     return JSON.parse(value);
   } catch {
     return value;
   }
+}
+function setItem(key, value, generation) {
+  if (generation !== getResetGeneration()) return false;
+  const storageKey = getVersionedKey(key, generation);
+  GM_setValue(storageKey, JSON.stringify(value));
+  if (generation !== getResetGeneration()) {
+    GM_deleteValue(storageKey);
+    return false;
+  }
+  return true;
+}
+function watchStorageReset(onReset) {
+  GM_addValueChangeListener(resetKey, (_key, _oldValue, _newValue, remote) => {
+    if (remote) onReset(getResetGeneration());
+  });
+}
+function resetStorage() {
+  const keys = GM_listValues().filter((key) => key !== resetKey);
+  const random = crypto.getRandomValues(new Uint32Array(4));
+  const generation = Array.from(random, (value) => value.toString(16).padStart(8, "0")).join("");
+  GM_setValue(resetKey, generation);
+  const errors = [];
+  for (const key of keys) {
+    try {
+      GM_deleteValue(key);
+    } catch (error) {
+      errors.push(error);
+    }
+  }
+  return errors;
 }
 function createRateLimiter(callback, { wait, maxWait, leading = false }) {
   let args = null;
@@ -1191,6 +1236,13 @@ function applyRatioPosition(button) {
   button.style.right = "auto";
   button.style.bottom = "auto";
 }
+function resetFloatingButtonPosition(button) {
+  button.style.removeProperty("left");
+  button.style.removeProperty("top");
+  button.style.right = `${DEFAULT_RIGHT_PX}px`;
+  button.style.bottom = `${DEFAULT_BOTTOM_PX}px`;
+  updateButtonRatio(button);
+}
 function initFloatingButton(options) {
   const existing = document.getElementById("id-floating-btn");
   if (existing) {
@@ -1205,8 +1257,7 @@ function initFloatingButton(options) {
     </svg>
   `);
   document.body.appendChild(button);
-  button.style.right = `${DEFAULT_RIGHT_PX}px`;
-  button.style.bottom = `${DEFAULT_BOTTOM_PX}px`;
+  resetFloatingButtonPosition(button);
   enableDraggable({
     target: button,
     onClick: () => options.onToggle(),
@@ -4634,7 +4685,7 @@ function createPanel() {
               <span>文件前缀</span>
               <input type="text" id="id-prefix" class="id-input" placeholder="如 photo" />
             </label>
-            <button type="button" class="id-btn id-btn-danger" id="id-clear-storage">清除存储</button>
+            <button type="button" class="id-btn id-btn-danger" id="id-reset-script">重置</button>
           </div>
         </div>
         ${renderSizeFilter()}
@@ -4655,6 +4706,14 @@ function createPanel() {
     hidePanel();
   });
   return panel;
+}
+function resetPanelLayout(panel) {
+  for (const property of ["top", "left", "right", "bottom", "transform", "width", "height", "opacity"]) {
+    panel.style.removeProperty(property);
+  }
+  panel.querySelector(".id-panel-options").open = false;
+  panel.querySelector(".id-panel-controls").scrollTop = 0;
+  hidePanel();
 }
 function renderSizeFilter() {
   return `
@@ -4687,7 +4746,7 @@ function renderSizeFilter() {
               <input type="checkbox" id="id-include-unknown" checked />
               包含未知尺寸
             </label>
-            <button type="button" class="id-btn id-size-filter-reset" id="id-reset-size-filter">重置</button>
+            <button type="button" class="id-btn id-size-filter-reset" id="id-reset-size-filter">重置尺寸筛选</button>
           </div>
         </div>
         <span class="id-size-filter-error" id="id-size-filter-error" role="alert"></span>
@@ -5163,10 +5222,7 @@ if (isTopWindow()) {
 const SHORTCUT_KEY = "i";
 const DOWNLOADED_HISTORY_KEY = (_b = (_a = config.imageDownloader) == null ? void 0 : _a.storageKeys) == null ? void 0 : _b.downloadHistory;
 const GIF_QUALITY_MODE_KEY = (_d = (_c = config.imageDownloader) == null ? void 0 : _c.storageKeys) == null ? void 0 : _d.gifQualityMode;
-const SIZE_FILTER_KEY = (_f = (_e = config.imageDownloader) == null ? void 0 : _e.storageKeys) == null ? void 0 : _f.sizeFilter;
-const PAGE_SELECTION_ENABLED_KEY = (_h = (_g = config.imageDownloader) == null ? void 0 : _g.storageKeys) == null ? void 0 : _h.pageSelectionEnabled;
 const DEEP_CAPTURE_KEY = config.imageDownloader.storageKeys.deepCapture;
-const PAGE_CHECKBOX_SIZE_KEY = config.imageDownloader.storageKeys.pageCheckboxSize;
 function normalizeGifQualityMode(mode) {
   return mode === "low" ? "low" : "high";
 }
@@ -5182,10 +5238,10 @@ function normalizeGifQualityMode(mode) {
   const selectedImages = /* @__PURE__ */ new Map();
   const downloadHistory = [];
   let useHighQualityGif = true;
-  let sizeFilter = { ...DEFAULT_SIZE_FILTER };
+  let sizeFilter2 = { ...DEFAULT_SIZE_FILTER };
   let activeDownloads = 0;
   let latestDownloadId = 0;
-  const imageCapture = new ImageCapture();
+  let imageCapture = new ImageCapture();
   const imageCollection = new ImageCollection();
   function updateDownloadedCount(downloadedCountText) {
     if (!downloadedCountText) return;
@@ -5200,9 +5256,10 @@ function normalizeGifQualityMode(mode) {
     }
     return null;
   }
-  async function loadDownloadHistory(downloadedCountText) {
+  function loadDownloadHistory(downloadedCountText, generation) {
+    downloadHistory.length = 0;
     try {
-      const storedHistory = await getItem(DOWNLOADED_HISTORY_KEY, []);
+      const storedHistory = getItem(DOWNLOADED_HISTORY_KEY, [], generation);
       if (Array.isArray(storedHistory)) {
         storedHistory.forEach((record) => {
           const normalized = normalizeHistoryRecord(record);
@@ -5218,10 +5275,11 @@ function normalizeGifQualityMode(mode) {
       updateDownloadedCount(downloadedCountText);
     }
   }
-  async function saveDownloadHistory() {
+  function saveDownloadHistory(generation) {
     try {
-      await setItem(DOWNLOADED_HISTORY_KEY, downloadHistory);
-      logger.debug("下载历史已保存", { count: downloadHistory.length });
+      if (setItem(DOWNLOADED_HISTORY_KEY, downloadHistory, generation)) {
+        logger.debug("下载历史已保存", { count: downloadHistory.length });
+      }
     } catch (error) {
       logger.error("保存下载历史失败", error);
     }
@@ -5242,6 +5300,13 @@ function normalizeGifQualityMode(mode) {
   async function init() {
     var _a2;
     logger.info("imageDownloader 初始化开始", { logLevel: config.logLevel });
+    try {
+      clearLegacyScopedSettings();
+    } catch (error) {
+      logger.warn("清除旧版全局设置失败", error);
+    }
+    let storageGeneration = getResetGeneration();
+    let scopedKeys = getScopedStorageKeys(window.location);
     const panel = createPanel();
     const activeEnhancer = getActiveEnhancerName();
     const enhancerStatus = panel.querySelector("#id-enhancer-status");
@@ -5253,7 +5318,7 @@ function normalizeGifQualityMode(mode) {
       enhancerStatus.textContent = "";
       enhancerStatus.classList.remove("active");
     }
-    initFloatingButton({
+    const floatingButton = initFloatingButton({
       onToggle: togglePanel
     });
     hidePanel();
@@ -5261,7 +5326,7 @@ function normalizeGifQualityMode(mode) {
     const selectAllBtn = panel.querySelector("#id-select-all");
     const selectNoneBtn = panel.querySelector("#id-select-none");
     const downloadBtn = panel.querySelector("#id-download");
-    const clearStorageBtn = panel.querySelector("#id-clear-storage");
+    const resetScriptBtn = panel.querySelector("#id-reset-script");
     const clearCapturedBtn = panel.querySelector("#id-clear-captured");
     const captureBtn = panel.querySelector("#id-capture");
     const autoCaptureToggle = panel.querySelector("#id-auto-capture-toggle");
@@ -5269,9 +5334,6 @@ function normalizeGifQualityMode(mode) {
     const pageSelectionToggle = panel.querySelector("#id-page-selection-toggle");
     const pageCheckboxSizeInput = panel.querySelector("#id-page-checkbox-size");
     const pageCheckboxSizeValue = panel.querySelector("#id-page-checkbox-size-value");
-    deepCaptureToggle.disabled = true;
-    pageSelectionToggle.disabled = true;
-    pageCheckboxSizeInput.disabled = true;
     const prefixInput = panel.querySelector("#id-prefix");
     const gifQualityToggle = panel.querySelector("#id-gif-quality-toggle");
     const minWidthInput = panel.querySelector("#id-min-width");
@@ -5293,35 +5355,6 @@ function normalizeGifQualityMode(mode) {
     const scheduleSizeFilter = createRateLimiter(applySizeFilterFromControls, { wait: 250, maxWait: 1e3 });
     const pendingDimensions = /* @__PURE__ */ new Set();
     const scheduleDimensionRender = createRateLimiter(renderDimensionUpdates, { wait: 250, maxWait: 1e3 });
-    await loadDownloadHistory(downloadedCountText);
-    try {
-      const storedFilter = await getItem(SIZE_FILTER_KEY, DEFAULT_SIZE_FILTER);
-      sizeFilter = normalizeStoredSizeFilter(storedFilter);
-    } catch (error) {
-      logger.warn("读取尺寸筛选设置失败，使用默认设置", error);
-      sizeFilter = { ...DEFAULT_SIZE_FILTER };
-    }
-    syncSizeFilterControls();
-    try {
-      const storedMode = normalizeGifQualityMode(await getItem(GIF_QUALITY_MODE_KEY, "high"));
-      useHighQualityGif = storedMode !== "low";
-    } catch (error) {
-      logger.warn("读取 GIF 画质模式失败，使用默认清晰模式", error);
-      useHighQualityGif = true;
-    }
-    if (gifQualityToggle) {
-      gifQualityToggle.checked = useHighQualityGif;
-      gifQualityToggle.addEventListener("change", async () => {
-        useHighQualityGif = Boolean(gifQualityToggle.checked);
-        try {
-          await setItem(GIF_QUALITY_MODE_KEY, useHighQualityGif ? "high" : "low");
-        } catch (error) {
-          logger.warn("保存 GIF 画质模式失败", error);
-        }
-        statusText.textContent = useHighQualityGif ? "动态图画质：清晰（更慢、更大）" : "动态图画质：标准（更快、更小）";
-      });
-    }
-    let imageSelector = null;
     const dimensionResolver = new ImageDimensionResolver({
       concurrency: 4,
       timeout: 15e3,
@@ -5329,7 +5362,7 @@ function normalizeGifQualityMode(mode) {
         handleDimensionsResolved(src, width, height);
       }
     });
-    imageSelector = new ImageSelector({
+    const imageSelector = new ImageSelector({
       grid,
       onSelectionChange: (selected, { source } = {}) => {
         if (source === "render") return;
@@ -5391,62 +5424,81 @@ function normalizeGifQualityMode(mode) {
       pageImageSelector.setCheckboxSize(size, { immediate });
       return size;
     }
-    async function loadPageSetting(key, defaultValue) {
+    function readSetting(key, defaultValue) {
       try {
-        return await getItem(key, defaultValue);
+        return getItem(key, defaultValue, storageGeneration);
       } catch (error) {
-        logger.warn("读取网页图片设置失败", error);
+        logger.warn("读取图片下载器设置失败，使用默认设置", error);
         return defaultValue;
       }
     }
-    syncDeepCaptureMode(await loadPageSetting(DEEP_CAPTURE_KEY, false) === true);
-    syncPageCheckboxSize(await loadPageSetting(PAGE_CHECKBOX_SIZE_KEY, DEFAULT_CHECKBOX_SIZE));
-    deepCaptureToggle.addEventListener("change", async () => {
+    function saveSetting(key, value, errorMessage) {
+      try {
+        if (setItem(key, value, storageGeneration)) return true;
+        syncStorageReset();
+      } catch (error) {
+        logger.warn(errorMessage, error);
+        statusText.textContent = errorMessage;
+      }
+      return false;
+    }
+    function loadPageSettings(keys = getScopedStorageKeys(window.location)) {
+      scopedKeys = keys;
+      syncPageCheckboxSize(readSetting(scopedKeys.pageCheckboxSize, DEFAULT_CHECKBOX_SIZE));
+      pageSelectionToggle.checked = readSetting(scopedKeys.pageSelectionEnabled, false) === true;
+      syncPageSelectionMode();
+      pageImageSelector.rescan();
+    }
+    function syncPageScope() {
+      if (syncStorageReset()) return true;
+      const nextKeys = getScopedStorageKeys(window.location);
+      if (nextKeys.pageSelectionEnabled === scopedKeys.pageSelectionEnabled) return false;
+      loadPageSettings(nextKeys);
+      return true;
+    }
+    function loadStoredSettings() {
+      const keys = getScopedStorageKeys(window.location);
+      loadDownloadHistory(downloadedCountText, storageGeneration);
+      sizeFilter2 = normalizeStoredSizeFilter(readSetting(keys.sizeFilter, DEFAULT_SIZE_FILTER));
+      syncSizeFilterControls();
+      showSizeFilterErrors();
+      useHighQualityGif = normalizeGifQualityMode(readSetting(GIF_QUALITY_MODE_KEY, "high")) === "high";
+      gifQualityToggle.checked = useHighQualityGif;
+      syncDeepCaptureMode(readSetting(DEEP_CAPTURE_KEY, false) === true);
+      loadPageSettings(keys);
+    }
+    gifQualityToggle.addEventListener("change", () => {
+      if (syncStorageReset()) return;
+      useHighQualityGif = gifQualityToggle.checked;
+      if (saveSetting(GIF_QUALITY_MODE_KEY, useHighQualityGif ? "high" : "low", "保存动图画质失败")) {
+        statusText.textContent = useHighQualityGif ? "动态图画质：清晰（更慢、更大）" : "动态图画质：标准（更快、更小）";
+      }
+    });
+    deepCaptureToggle.addEventListener("change", () => {
+      if (syncStorageReset()) return;
       const enabled = deepCaptureToggle.checked;
       syncDeepCaptureMode(enabled);
-      try {
-        await setItem(DEEP_CAPTURE_KEY, enabled);
-      } catch (error) {
-        logger.warn("保存深度捕捉设置失败", error);
-        statusText.textContent = "保存深度捕捉设置失败";
-      }
+      saveSetting(DEEP_CAPTURE_KEY, enabled, "保存深度捕捉设置失败");
     });
     pageCheckboxSizeInput.addEventListener("input", () => {
+      if (syncPageScope()) return;
       syncPageCheckboxSize(pageCheckboxSizeInput.valueAsNumber, { immediate: false });
     });
-    pageCheckboxSizeInput.addEventListener("change", async () => {
+    pageCheckboxSizeInput.addEventListener("change", () => {
+      if (syncPageScope()) return;
       const size = syncPageCheckboxSize(pageCheckboxSizeInput.valueAsNumber);
-      try {
-        await setItem(PAGE_CHECKBOX_SIZE_KEY, size);
-      } catch (error) {
-        logger.warn("保存复选框大小失败", error);
-        statusText.textContent = "保存复选框大小失败";
-      }
+      saveSetting(scopedKeys.pageCheckboxSize, size, "保存复选框大小失败");
     });
-    deepCaptureToggle.disabled = false;
-    pageCheckboxSizeInput.disabled = false;
-    try {
-      pageSelectionToggle.checked = await getItem(PAGE_SELECTION_ENABLED_KEY, false) === true;
-    } catch (error) {
-      pageSelectionToggle.checked = false;
-      logger.warn("读取网页选图设置失败", error);
-    }
-    syncPageSelectionMode();
-    pageSelectionToggle.addEventListener("change", async () => {
+    pageSelectionToggle.addEventListener("change", () => {
+      if (syncPageScope()) return;
       syncPageSelectionMode();
-      try {
-        await setItem(PAGE_SELECTION_ENABLED_KEY, pageSelectionToggle.checked);
-      } catch (error) {
-        logger.warn("保存网页选图设置失败", error);
-        statusText.textContent = "保存网页选图设置失败";
-      }
+      saveSetting(scopedKeys.pageSelectionEnabled, pageSelectionToggle.checked, "保存网页选图设置失败");
     });
-    pageSelectionToggle.disabled = false;
     function syncSizeFilterControls() {
       for (const [key, input] of Object.entries(sizeInputs)) {
-        input.value = sizeFilter[key] ?? "";
+        input.value = sizeFilter2[key] ?? "";
       }
-      includeUnknownToggle.checked = sizeFilter.includeUnknown;
+      includeUnknownToggle.checked = sizeFilter2.includeUnknown;
     }
     function readSizeFilterControls() {
       return {
@@ -5466,13 +5518,6 @@ function normalizeGifQualityMode(mode) {
       sizeFilterError.textContent = message;
       sizeFilterError.classList.toggle("is-visible", Boolean(message));
     }
-    async function saveSizeFilter() {
-      try {
-        await setItem(SIZE_FILTER_KEY, sizeFilter);
-      } catch (error) {
-        logger.warn("保存尺寸筛选设置失败", error);
-      }
-    }
     function getPanelImages() {
       const retained = [];
       for (const [key, image] of selectedImages) {
@@ -5484,13 +5529,13 @@ function normalizeGifQualityMode(mode) {
     }
     function updateSizeFilterSummary(images = getPanelImages(), visibleCount = null) {
       if (!sizeFilterSummary) return;
-      const displayed = visibleCount ?? filterImagesBySize(images, sizeFilter, selectedImages).length;
+      const displayed = visibleCount ?? filterImagesBySize(images, sizeFilter2, selectedImages).length;
       const unknown = images.filter((image) => !isKnownImageSize(image)).length;
       sizeFilterSummary.textContent = `展示 ${displayed}/${images.length} · 尺寸未知 ${unknown}`;
     }
     function renderFilteredImages({ fromGrid = false, preserveScroll = true } = {}) {
       const images = getPanelImages();
-      const visibleImages = filterImagesBySize(images, sizeFilter, selectedImages);
+      const visibleImages = filterImagesBySize(images, sizeFilter2, selectedImages);
       const previous = imageSelector.resources;
       const sameImages = previous.length === visibleImages.length && visibleImages.every((image, i) => previous[i] === image);
       if (!fromGrid || !sameImages) {
@@ -5503,7 +5548,7 @@ function normalizeGifQualityMode(mode) {
       dimensionResolver.enqueue(images);
     }
     function renderDimensionUpdates() {
-      if (isSizeFilterActive(sizeFilter)) {
+      if (isSizeFilterActive(sizeFilter2)) {
         renderFilteredImages();
       } else {
         imageSelector.refreshDimensions(pendingDimensions);
@@ -5525,24 +5570,25 @@ function normalizeGifQualityMode(mode) {
       scheduleDimensionRender();
     }
     function applySizeFilterFromControls() {
+      if (syncStorageReset()) return false;
       const validation = validateSizeFilter(readSizeFilterControls());
       if (!validation.valid) {
         showSizeFilterErrors(validation.errors);
         return false;
       }
       showSizeFilterErrors();
-      sizeFilter = validation.settings;
+      sizeFilter2 = validation.settings;
       renderFilteredImages();
-      saveSizeFilter();
-      return true;
+      return saveSetting(scopedKeys.sizeFilter, sizeFilter2, "保存尺寸筛选设置失败");
     }
     function resetSizeFilter() {
+      if (syncStorageReset()) return;
       scheduleSizeFilter.cancel();
-      sizeFilter = { ...DEFAULT_SIZE_FILTER };
+      sizeFilter2 = { ...DEFAULT_SIZE_FILTER };
       syncSizeFilterControls();
       showSizeFilterErrors();
       renderFilteredImages();
-      saveSizeFilter();
+      saveSetting(scopedKeys.sizeFilter, sizeFilter2, "保存尺寸筛选设置失败");
     }
     function scanAndUpdate({ replace = false, source = "manual" } = {}) {
       const scannedImages = imageCapture.getAllImages({ refreshCanvases: source !== "auto" });
@@ -5600,6 +5646,7 @@ function normalizeGifQualityMode(mode) {
     });
     resetSizeFilterBtn.addEventListener("click", resetSizeFilter);
     autoCaptureToggle.addEventListener("change", () => {
+      if (syncStorageReset()) return;
       if (autoCaptureToggle.checked) {
         statusText.textContent = `自动捕获中：累计 ${imageCollection.size} 张`;
         autoCaptureController.start();
@@ -5616,44 +5663,57 @@ function normalizeGifQualityMode(mode) {
     selectNoneBtn.addEventListener("click", () => {
       imageSelector.selectNone();
     });
-    clearCapturedBtn.addEventListener("click", () => {
+    function clearCapturedImages() {
       scheduleManualCapture.cancel();
       dimensionResolver.reset();
       imageCollection.clear();
       currentImages = [];
       selectedImages.clear();
       renderFilteredImages({ preserveScroll: false });
+    }
+    clearCapturedBtn.addEventListener("click", () => {
+      clearCapturedImages();
       statusText.textContent = autoCaptureController.active ? "已清空捕获，自动捕获将继续累计" : "已清空捕获图片";
       logger.info("已清空当前捕获图片");
     });
-    clearStorageBtn.addEventListener("click", async () => {
-      const confirmed = window.confirm("确认清除当前脚本的存储记录吗？");
-      if (!confirmed) return;
-      downloadHistory.length = 0;
+    function syncStorageReset(generation = getResetGeneration()) {
+      if (generation === storageGeneration) return false;
+      storageGeneration = generation;
       scheduleSizeFilter.cancel();
+      autoCaptureController.stop();
+      autoCaptureToggle.checked = false;
+      pageImageSelector.stop();
+      imageCapture.onImageFormatChanged = null;
+      imageCapture = new ImageCapture();
+      imageCapture.onImageFormatChanged = pageImageSelector.scheduleFormatUpdate;
+      activeDownloads = 0;
+      prefixInput.value = "";
+      clearCapturedImages();
+      loadStoredSettings();
+      updateSizeFilterSummary();
+      resetPanelLayout(panel);
+      resetFloatingButtonPosition(floatingButton);
+      statusText.textContent = "已重置图片下载器";
+      return true;
+    }
+    resetScriptBtn.addEventListener("click", () => {
+      const confirmed = window.confirm("确定重置图片下载器？这将清除所有网站和页面的设置及下载历史。");
+      if (!confirmed) return;
       try {
-        await setItem(PAGE_SELECTION_ENABLED_KEY, false);
-        pageSelectionToggle.checked = false;
-        syncPageSelectionMode();
-        await setItem(DEEP_CAPTURE_KEY, false);
-        syncDeepCaptureMode(false);
-        await setItem(PAGE_CHECKBOX_SIZE_KEY, DEFAULT_CHECKBOX_SIZE);
-        syncPageCheckboxSize(DEFAULT_CHECKBOX_SIZE);
-        await setItem(DOWNLOADED_HISTORY_KEY, []);
-        sizeFilter = { ...DEFAULT_SIZE_FILTER };
-        await setItem(SIZE_FILTER_KEY, sizeFilter);
-        syncSizeFilterControls();
-        showSizeFilterErrors();
-        renderFilteredImages();
-        updateDownloadedCount(downloadedCountText);
-        statusText.textContent = "存储已清除";
-        logger.info("图片脚本存储已清除");
+        const errors = resetStorage();
+        syncStorageReset();
+        if (errors.length) {
+          showPanel();
+          statusText.textContent = "已恢复默认设置，部分旧记录未清除，请重试";
+          logger.error("清除旧记录失败", errors);
+        }
       } catch (error) {
-        statusText.textContent = "清除存储失败";
-        logger.error("清除图片脚本存储失败", error);
+        statusText.textContent = "重置失败，请重试";
+        logger.error("重置图片下载器失败", error);
       }
     });
     downloadBtn.addEventListener("click", () => {
+      if (syncStorageReset()) return;
       if (selectedImages.size === 0) {
         alert("请先选择要下载的图片");
         return;
@@ -5665,16 +5725,20 @@ function normalizeGifQualityMode(mode) {
         prefix
       });
       activeDownloads++;
+      const downloadGeneration = storageGeneration;
       const downloadId = ++latestDownloadId;
       const showProgress = createRateLimiter((current, total) => {
-        if (downloadId === latestDownloadId) statusText.textContent = `下载中: ${current}/${total}`;
+        if (downloadGeneration === storageGeneration && downloadId === latestDownloadId) {
+          statusText.textContent = `下载中: ${current}/${total}`;
+        }
       }, { wait: 250, maxWait: 1e3, leading: true });
       const downloader = new BatchDownloader({
         prefix,
         animatedGifHighQuality: useHighQualityGif,
         onProgress: showProgress,
-        onComplete: async (success, failed, successUrls = []) => {
+        onComplete: (success, failed, successUrls = []) => {
           showProgress.cancel();
+          if (downloadGeneration !== storageGeneration || syncStorageReset()) return;
           activeDownloads--;
           if (downloadId === latestDownloadId) statusText.textContent = `完成: 成功 ${success}, 失败 ${failed}`;
           if (successUrls.length > 0) {
@@ -5688,7 +5752,7 @@ function normalizeGifQualityMode(mode) {
               }
             });
             updateDownloadedCount(downloadedCountText);
-            await saveDownloadHistory();
+            saveDownloadHistory(downloadGeneration);
           }
           logger.info("下载流程完成", {
             success,
@@ -5714,6 +5778,12 @@ function normalizeGifQualityMode(mode) {
       const minutes = String(now.getMinutes()).padStart(2, "0");
       return `${month}${day}${hours}${minutes}`;
     }
+    loadStoredSettings();
+    watchStorageReset(syncStorageReset);
+    syncStorageReset();
+    if (window.onurlchange === null) window.addEventListener("urlchange", syncPageScope);
+    window.addEventListener("popstate", syncPageScope);
+    window.addEventListener("pageshow", syncPageScope);
     updateDownloadButton();
     updateSizeFilterSummary();
     logger.info("imageDownloader 初始化完成", {

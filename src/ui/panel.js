@@ -40,7 +40,7 @@ export function createPanel() {
               <span>文件前缀</span>
               <input type="text" id="id-prefix" class="id-input" placeholder="如 photo" />
             </label>
-            <button type="button" class="id-btn id-btn-danger" id="id-clear-storage">清除存储</button>
+            <button type="button" class="id-btn id-btn-danger" id="id-reset-script">重置</button>
           </div>
         </div>
         ${renderSizeFilter()}
@@ -69,6 +69,15 @@ export function createPanel() {
   });
 
   return panel;
+}
+
+export function resetPanelLayout(panel) {
+  for (const property of ['top', 'left', 'right', 'bottom', 'transform', 'width', 'height', 'opacity']) {
+    panel.style.removeProperty(property);
+  }
+  panel.querySelector('.id-panel-options').open = false;
+  panel.querySelector('.id-panel-controls').scrollTop = 0;
+  hidePanel();
 }
 
 function renderSizeFilter() {
@@ -102,7 +111,7 @@ function renderSizeFilter() {
               <input type="checkbox" id="id-include-unknown" checked />
               包含未知尺寸
             </label>
-            <button type="button" class="id-btn id-size-filter-reset" id="id-reset-size-filter">重置</button>
+            <button type="button" class="id-btn id-size-filter-reset" id="id-reset-size-filter">重置尺寸筛选</button>
           </div>
         </div>
         <span class="id-size-filter-error" id="id-size-filter-error" role="alert"></span>

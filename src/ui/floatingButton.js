@@ -35,6 +35,14 @@ function applyRatioPosition(button) {
   button.style.bottom = 'auto';
 }
 
+export function resetFloatingButtonPosition(button) {
+  button.style.removeProperty('left');
+  button.style.removeProperty('top');
+  button.style.right = `${DEFAULT_RIGHT_PX}px`;
+  button.style.bottom = `${DEFAULT_BOTTOM_PX}px`;
+  updateButtonRatio(button);
+}
+
 /**
  * 悬浮按钮模块
  * 提供展开/折叠面板的悬浮按钮
@@ -62,8 +70,7 @@ export function initFloatingButton(options) {
 
   document.body.appendChild(button);
 
-  button.style.right = `${DEFAULT_RIGHT_PX}px`;
-  button.style.bottom = `${DEFAULT_BOTTOM_PX}px`;
+  resetFloatingButtonPosition(button);
 
   enableDraggable({
     target: button,
