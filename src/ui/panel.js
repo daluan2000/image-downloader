@@ -21,6 +21,58 @@ export function createPanel() {
     </div>
     <div class="id-enhancer-status" id="id-enhancer-status"></div>
     <div class="id-panel-controls">
+      <details class="id-panel-options">
+        <summary class="id-panel-options-toggle">设置与筛选</summary>
+        <div class="id-toolbar-settings">
+          <div class="id-toolbar-modes" role="group" aria-label="图片模式">
+            ${renderSwitch('id-auto-capture-toggle', '自动捕获', '开启后会在滚动和页面变化时持续累计图片')}
+            ${renderSwitch('id-deep-capture-toggle', '深度捕捉', '额外捕捉内联 SVG、伪元素、开放 Shadow DOM、可读取的 iframe 和可导出的 Canvas')}
+            ${renderSwitch('id-page-selection-toggle', '网页选图', '在网页可见图片上显示复选框')}
+            ${renderSwitch('id-gif-quality-toggle', '动图清晰模式', '清晰下载速度更慢，体积更大', true)}
+          </div>
+          <label class="id-checkbox-size">
+            <span>复选框大小</span>
+            <input type="range" id="id-page-checkbox-size" min="${MIN_CHECKBOX_SIZE}" max="${MAX_CHECKBOX_SIZE}" step="1" value="${DEFAULT_CHECKBOX_SIZE}" />
+            <output id="id-page-checkbox-size-value" for="id-page-checkbox-size">${DEFAULT_CHECKBOX_SIZE} px</output>
+          </label>
+          <div class="id-toolbar-file">
+            <label class="id-prefix-label">
+              <span>文件前缀</span>
+              <input type="text" id="id-prefix" class="id-input" placeholder="如 photo" />
+            </label>
+            <button type="button" class="id-btn id-btn-danger" id="id-clear-storage">清除存储</button>
+          </div>
+        </div>
+        ${renderSizeFilter()}
+      </details>
+    </div>
+    <div class="id-image-grid"></div>
+    <div class="id-panel-footer">
+      <span class="id-status">点击「捕获图片」开始</span>
+      <span class="id-downloaded-count" id="id-downloaded-count">历史下载数: 0</span>
+    </div>
+    <div class="id-resize-handle"></div>
+  `;
+
+  panel.querySelector('.id-panel-controls').prepend(createToolbar());
+  document.body.appendChild(panel);
+
+  // 初始化拖拽功能
+  initDraggable(panel);
+
+  // 初始化改变大小功能
+  initResizable(panel);
+
+  // 关闭按钮 - 直接隐藏面板
+  panel.querySelector('#id-close-btn').addEventListener('click', () => {
+    hidePanel();
+  });
+
+  return panel;
+}
+
+function renderSizeFilter() {
+  return `
       <section class="id-size-filter" aria-labelledby="id-size-filter-title">
         <div class="id-size-filter-header">
           <span class="id-size-filter-title" id="id-size-filter-title">尺寸筛选</span>
@@ -55,30 +107,7 @@ export function createPanel() {
         </div>
         <span class="id-size-filter-error" id="id-size-filter-error" role="alert"></span>
       </section>
-    </div>
-    <div class="id-image-grid"></div>
-    <div class="id-panel-footer">
-      <span class="id-status">点击「捕获图片」开始</span>
-      <span class="id-downloaded-count" id="id-downloaded-count">历史下载数: 0</span>
-    </div>
-    <div class="id-resize-handle"></div>
   `;
-
-  panel.querySelector('.id-panel-controls').prepend(createToolbar());
-  document.body.appendChild(panel);
-
-  // 初始化拖拽功能
-  initDraggable(panel);
-
-  // 初始化改变大小功能
-  initResizable(panel);
-
-  // 关闭按钮 - 直接隐藏面板
-  panel.querySelector('#id-close-btn').addEventListener('click', () => {
-    hidePanel();
-  });
-
-  return panel;
 }
 
 /**
@@ -146,26 +175,6 @@ export function createToolbar() {
         <button type="button" class="id-btn" id="id-select-all">全选</button>
         <button type="button" class="id-btn" id="id-select-none">全不选</button>
         <button type="button" class="id-btn" id="id-clear-captured">清空捕获</button>
-      </div>
-    </div>
-    <div class="id-toolbar-settings">
-      <div class="id-toolbar-modes" role="group" aria-label="图片模式">
-        ${renderSwitch('id-auto-capture-toggle', '自动捕获', '开启后会在滚动和页面变化时持续累计图片')}
-        ${renderSwitch('id-deep-capture-toggle', '深度捕捉', '额外捕捉内联 SVG、伪元素、开放 Shadow DOM、可读取的 iframe 和可导出的 Canvas')}
-        ${renderSwitch('id-page-selection-toggle', '网页选图', '在网页可见图片上显示复选框')}
-        ${renderSwitch('id-gif-quality-toggle', '动图清晰模式', '清晰下载速度更慢，体积更大', true)}
-      </div>
-      <label class="id-checkbox-size">
-        <span>复选框大小</span>
-        <input type="range" id="id-page-checkbox-size" min="${MIN_CHECKBOX_SIZE}" max="${MAX_CHECKBOX_SIZE}" step="1" value="${DEFAULT_CHECKBOX_SIZE}" />
-        <output id="id-page-checkbox-size-value" for="id-page-checkbox-size">${DEFAULT_CHECKBOX_SIZE} px</output>
-      </label>
-      <div class="id-toolbar-file">
-        <label class="id-prefix-label">
-          <span>文件前缀</span>
-          <input type="text" id="id-prefix" class="id-input" placeholder="如 photo" />
-        </label>
-        <button type="button" class="id-btn id-btn-danger" id="id-clear-storage">清除存储</button>
       </div>
     </div>
   `;

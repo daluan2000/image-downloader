@@ -149,9 +149,58 @@
 }
 
 .id-toolbar {
-  display: grid;
-  gap: 10px;
-  padding: 12px 14px;
+  padding: 12px 14px 8px;
+}
+
+.id-panel-options {
+  display: block;
+  margin: 0 14px 12px;
+}
+
+.id-panel-options-toggle {
+  box-sizing: border-box;
+  min-height: var(--id-control-height);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 10px;
+  border: 1px solid var(--id-border);
+  border-radius: var(--id-control-radius);
+  background: #f7f8fc;
+  color: #354058;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.25;
+  cursor: pointer;
+  list-style: none;
+}
+
+.id-panel-options-toggle::-webkit-details-marker {
+  display: none;
+}
+
+.id-panel-options-toggle::after {
+  content: '';
+  flex: 0 0 7px;
+  height: 7px;
+  border-right: 2px solid currentColor;
+  border-bottom: 2px solid currentColor;
+  transform: translateY(-2px) rotate(45deg);
+}
+
+.id-panel-options-toggle:hover {
+  background: #f1f3f8;
+}
+
+.id-panel-options[open] > .id-panel-options-toggle {
+  border-color: #c9c3ed;
+  color: var(--id-accent);
+}
+
+.id-panel-options[open] > .id-panel-options-toggle::after {
+  transform: translateY(2px) rotate(225deg);
 }
 
 .id-toolbar-actions,
@@ -175,8 +224,7 @@
 }
 
 .id-toolbar-settings {
-  padding-top: 10px;
-  border-top: 1px solid #eef0f5;
+  padding: 10px 0;
 }
 
 .id-checkbox-size {
@@ -336,6 +384,7 @@
 
 .id-btn:focus-visible,
 .id-input:focus-visible,
+.id-panel-options-toggle:focus-visible,
 .id-switch-label input:focus-visible + .id-switch-track,
 .id-include-unknown-label input:focus-visible {
   outline: 2px solid var(--id-accent);
@@ -360,7 +409,7 @@
    尺寸筛选
    =========================== */
 .id-size-filter {
-  margin: 0 14px 12px;
+  margin: 0;
   padding: 9px 10px;
   background: #f7f8fc;
   border: 1px solid #e6e8f1;
