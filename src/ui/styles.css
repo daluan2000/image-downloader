@@ -179,6 +179,27 @@
   border-top: 1px solid #eef0f5;
 }
 
+.id-checkbox-size {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-size: 12px;
+  color: #354058;
+}
+
+.id-checkbox-size input {
+  width: 92px;
+  min-width: 48px;
+  margin: 0;
+  accent-color: var(--id-accent);
+}
+
+.id-checkbox-size output {
+  min-width: 36px;
+  font-variant-numeric: tabular-nums;
+}
+
 .id-btn {
   box-sizing: border-box;
   min-height: var(--id-control-height);

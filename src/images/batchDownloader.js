@@ -925,14 +925,7 @@ export class BatchDownloader {
    * @returns {string}
    */
   generateFilename(url, index) {
-    // 获取原扩展名
-    let ext = this.getExtension(url);
-
-    // 如果没有扩展名，根据 MIME 类型判断
-    if (!ext) {
-      const mimeType = this.guessMimeType(url);
-      ext = this.mimeToExt(mimeType);
-    }
+    const ext = this.getExtension(url) || this.mimeToExt(this.guessMimeType(url)) || 'jpg';
 
     // 构建文件名
     const paddedIndex = String(index + 1).padStart(3, '0');
@@ -947,14 +940,9 @@ export class BatchDownloader {
    * @returns {string}
    */
   getExtension(url) {
-    const parts = url.split('.');
-    if (parts.length > 1) {
-      const ext = parts[parts.length - 1].toLowerCase().split('?')[0];
-      if (ext.length >= 2 && ext.length <= 4) {
-        return ext;
-      }
-    }
-    return null;
+    if (/^(data:|blob:)/i.test(url)) return null;
+    const path = url.split(/[?#]/, 1)[0];
+    return /\.([a-z0-9]{2,5})$/i.exec(path)?.[1].toLowerCase() ?? null;
   }
 
   /**
@@ -963,6 +951,8 @@ export class BatchDownloader {
    * @returns {string}
    */
   guessMimeType(url) {
+    const dataType = /^data:(image\/[^;,]+)/i.exec(url)?.[1];
+    if (dataType) return dataType;
     const urlLower = url.toLowerCase();
     if (urlLower.includes('png')) return 'image/png';
     if (urlLower.includes('gif')) return 'image/gif';
@@ -989,7 +979,11 @@ export class BatchDownloader {
       'image/bmp': 'bmp',
       'image/svg+xml': 'svg',
       'image/avif': 'avif',
+      'image/apng': 'apng',
+      'image/x-icon': 'ico',
+      'image/vnd.microsoft.icon': 'ico',
+      'image/tiff': 'tiff',
     };
-    return map[normalized] || null;
+    return map[normalized] || /^image\/([a-z0-9]{2,8})$/.exec(normalized)?.[1] || null;
   }
 }

@@ -2,6 +2,7 @@ import { createElement } from './dom.js';
 import { enableDraggable } from './draggable.js';
 import { enableResizable } from './resizable.js';
 import { hidePanel } from './floatingButton.js';
+import { DEFAULT_CHECKBOX_SIZE, MIN_CHECKBOX_SIZE, MAX_CHECKBOX_SIZE } from './pageImageSelector.js';
 
 /**
  * 创建主面板
@@ -150,9 +151,15 @@ export function createToolbar() {
     <div class="id-toolbar-settings">
       <div class="id-toolbar-modes" role="group" aria-label="图片模式">
         ${renderSwitch('id-auto-capture-toggle', '自动捕获', '开启后会在滚动和页面变化时持续累计图片')}
+        ${renderSwitch('id-deep-capture-toggle', '深度捕捉', '额外捕捉内联 SVG、伪元素、开放 Shadow DOM、可读取的 iframe 和可导出的 Canvas')}
         ${renderSwitch('id-page-selection-toggle', '网页选图', '在网页可见图片上显示复选框')}
         ${renderSwitch('id-gif-quality-toggle', '动图清晰模式', '清晰下载速度更慢，体积更大', true)}
       </div>
+      <label class="id-checkbox-size">
+        <span>复选框大小</span>
+        <input type="range" id="id-page-checkbox-size" min="${MIN_CHECKBOX_SIZE}" max="${MAX_CHECKBOX_SIZE}" step="1" value="${DEFAULT_CHECKBOX_SIZE}" />
+        <output id="id-page-checkbox-size-value" for="id-page-checkbox-size">${DEFAULT_CHECKBOX_SIZE} px</output>
+      </label>
       <div class="id-toolbar-file">
         <label class="id-prefix-label">
           <span>文件前缀</span>

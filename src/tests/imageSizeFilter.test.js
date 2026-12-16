@@ -100,3 +100,16 @@ test('corrupt or legacy stored settings fall back to defaults', () => {
     DEFAULT_SIZE_FILTER
   );
 });
+
+test('only unselected images are excluded by dimensions or the unknown-size option', () => {
+  const images = [
+    { src: 'https://example.test/small.png', width: 1, height: 1 },
+    { src: 'https://example.test/large.png', width: 900, height: 800 },
+    { src: 'https://example.test/unknown.png', width: 0, height: 0 },
+  ];
+  const filter = { ...DEFAULT_SIZE_FILTER, minWidth: 500, includeUnknown: false };
+  const selected = new Map([[images[0].src, images[0]], [images[2].src, images[2]]]);
+  assert.deepEqual(filterImagesBySize(images, filter, selected), images);
+  selected.delete(images[0].src);
+  assert.deepEqual(filterImagesBySize(images, filter, selected), images.slice(1));
+});

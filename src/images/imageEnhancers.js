@@ -134,7 +134,7 @@ const zhihuEnhancer = {
   pagePattern: /zhihu\.com/i,
 
   enhance(url) {
-    return url.replace(/_\w+(\.\w+)$/i, '$1');
+    return url.replace(/_\w+(\.\w+)(?=\?|$)/i, '$1');
   },
 };
 

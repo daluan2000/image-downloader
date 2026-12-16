@@ -3,6 +3,8 @@ import { getImageDedupKey } from '../images/imageUrl.js';
 
 function getFileName(url) {
   if (!url) return '未命名';
+  const dataType = /^data:image\/([^;,]+)/i.exec(url)?.[1];
+  if (dataType) return '内嵌图片 · ' + dataType.replace('+xml', '').toUpperCase();
   const parts = String(url).split('/');
   const filename = parts[parts.length - 1]?.split('?')[0] || '未命名';
   try {
@@ -64,10 +66,7 @@ export class ImageSelector extends ResourceSelector {
             const changed = img.width !== width || img.height !== height;
 
             if (changed) onDimensionsResolved(img.src, width, height);
-            helpers.updateResource({
-              width,
-              height,
-            });
+            Object.assign(img, { width, height });
 
             const sizeEl = thumb.closest('.id-image-item')?.querySelector('.id-size');
             if (sizeEl) sizeEl.textContent = `${width}×${height}`;
@@ -104,37 +103,21 @@ export class ImageSelector extends ResourceSelector {
   }
 
   /**
-   * 刷新图片列表时可按 URL 保留选择状态，并保持网格滚动位置。
+   * 按面板和网页共用的 URL 选择状态渲染，保留网格滚动位置。
    * @param {Array} resources - 图片数组
    * @param {object} options - 渲染选项
-   * @param {boolean} options.preserveSelection - 是否保留已选 URL
-   * @param {Iterable<string>} options.pageSelectionKeys - 网页中选中的图片 URL 键
+   * @param {Map<string, object>} options.selectedKeys - 已选图片 URL 键
    */
-  render(resources, { preserveSelection = false, pageSelectionKeys = [] } = {}) {
-    const selectedKeys = new Set(pageSelectionKeys);
+  render(resources, { selectedKeys, preserveScroll = true } = {}) {
     const previousScrollTop = this.grid.scrollTop;
 
-    if (preserveSelection) {
-      this.getSelectedResources().forEach((image) => {
-        selectedKeys.add(getImageDedupKey(image.src));
-      });
-    }
-
     super.render(resources, {
-      isInitiallySelected: (image) => selectedKeys.has(getImageDedupKey(image?.src)),
+      isInitiallySelected: (image) => selectedKeys?.has(getImageDedupKey(image?.src)),
     });
 
-    if (preserveSelection) {
+    if (preserveScroll) {
       this.grid.scrollTop = previousScrollTop;
     }
-  }
-
-  setImageSelected(key, checked) {
-    const index = this.resources.findIndex((image) => getImageDedupKey(image?.src) === key);
-    if (index < 0 || this.selected.has(index) === checked) return false;
-
-    this.toggle(index);
-    return true;
   }
 
   /**

@@ -1,3 +1,5 @@
+import { getImageDedupKey } from './imageUrl.js';
+
 export const DEFAULT_SIZE_FILTER = Object.freeze({
   minWidth: null,
   maxWidth: null,
@@ -84,11 +86,12 @@ export function isSizeFilterActive(settings) {
     settings?.includeUnknown === false;
 }
 
-export function filterImagesBySize(images, settings) {
+export function filterImagesBySize(images, settings, selectedKeys) {
   const list = Array.isArray(images) ? images : [];
   const filter = normalizeStoredSizeFilter(settings);
 
   return list.filter((image) => {
+    if (selectedKeys?.has(getImageDedupKey(image?.src))) return true;
     if (!isKnownImageSize(image)) return filter.includeUnknown;
 
     if (filter.minWidth !== null && image.width < filter.minWidth) return false;

@@ -39,12 +39,12 @@ if (isTopWindow()) {
 import { initFloatingButton, showPanel, hidePanel, togglePanel } from './ui/floatingButton.js';
 import { ImageCapture } from './images/imageCapture.js';
 import { ImageSelector } from './ui/imageSelector.js';
-import { PageImageSelector } from './ui/pageImageSelector.js';
+import { DEFAULT_CHECKBOX_SIZE, normalizeCheckboxSize, PageImageSelector } from './ui/pageImageSelector.js';
 import { getImageDedupKey } from './images/imageUrl.js';
 import { BatchDownloader } from './images/batchDownloader.js';
 import { createPanel } from './ui/panel.js';
 import { getActiveEnhancerName, getEnhancerDisplayName } from './images/imageEnhancers.js';
-import { ImageCollection } from './images/imageCollection.js';
+import { ImageCollection, sortImagesByDomPath } from './images/imageCollection.js';
 import { AutoCaptureController } from './images/autoCapture.js';
 import { ImageDimensionResolver } from './images/imageDimensionResolver.js';
 import {
@@ -65,6 +65,8 @@ const SIZE_FILTER_KEY =
   config.imageDownloader?.storageKeys?.sizeFilter || 'imageDownloader_size_filter';
 const PAGE_SELECTION_ENABLED_KEY =
   config.imageDownloader?.storageKeys?.pageSelectionEnabled || 'imageDownloader_page_selection_enabled';
+const DEEP_CAPTURE_KEY = config.imageDownloader.storageKeys.deepCapture;
+const PAGE_CHECKBOX_SIZE_KEY = config.imageDownloader.storageKeys.pageCheckboxSize;
 
 function normalizeGifQualityMode(mode) {
   return mode === 'low' ? 'low' : 'high';
@@ -86,9 +88,7 @@ function normalizeGifQualityMode(mode) {
 
   // 全局状态
   let currentImages = [];
-  let selectedImages = [];
-  let downloadSelection = new Map();
-  const pageSelectedImages = new Map();
+  const selectedImages = new Map();
   const downloadHistory = [];
   let useHighQualityGif = true;
   let sizeFilter = { ...DEFAULT_SIZE_FILTER };
@@ -207,8 +207,13 @@ function normalizeGifQualityMode(mode) {
   const clearCapturedBtn = panel.querySelector('#id-clear-captured');
   const captureBtn = panel.querySelector('#id-capture');
   const autoCaptureToggle = panel.querySelector('#id-auto-capture-toggle');
+  const deepCaptureToggle = panel.querySelector('#id-deep-capture-toggle');
   const pageSelectionToggle = panel.querySelector('#id-page-selection-toggle');
+  const pageCheckboxSizeInput = panel.querySelector('#id-page-checkbox-size');
+  const pageCheckboxSizeValue = panel.querySelector('#id-page-checkbox-size-value');
+  deepCaptureToggle.disabled = true;
   pageSelectionToggle.disabled = true;
+  pageCheckboxSizeInput.disabled = true;
   const prefixInput = panel.querySelector('#id-prefix');
   const gifQualityToggle = panel.querySelector('#id-gif-quality-toggle');
   const minWidthInput = panel.querySelector('#id-min-width');
@@ -282,15 +287,12 @@ function normalizeGifQualityMode(mode) {
   imageSelector = new ImageSelector({
     grid,
     onSelectionChange: (selected, { source } = {}) => {
-      if (source !== 'render' && pageSelectedImages.size > 0) {
-        const selectedKeys = new Set(selected.map((image) => getImageDedupKey(image.src)));
-        for (const image of selectedImages) {
-          const key = getImageDedupKey(image.src);
-          if (!selectedKeys.has(key)) pageSelectedImages.delete(key);
-        }
+      if (source === 'render') return;
+      selectedImages.clear();
+      for (const image of selected) {
+        selectedImages.set(getImageDedupKey(image.src), image);
       }
-      selectedImages = selected;
-      updateDownloadButton();
+      renderFilteredImages({ fromGrid: true });
     },
     onDimensionsResolved: (src, width, height) => {
       handleDimensionsResolved(src, width, height);
@@ -299,18 +301,33 @@ function normalizeGifQualityMode(mode) {
 
   const pageImageSelector = new PageImageSelector({
     isDownloaderUi: (element) => imageCapture.isDownloaderUiElement(element),
+    getRoots: () => imageCapture.getRoots(),
     getTargets: (element, posterVisible) => imageCapture.getPageImageTargets(element, posterVisible),
-    isSelected: (src) => downloadSelection.has(getImageDedupKey(src)),
-    onSelectionChange: (src, checked) => {
+    getDimensions: (src) => {
+      const image = imageCollection.get(src);
+      if (isKnownImageSize(image)) return image;
+      const dimensions = dimensionResolver.resolvedCache.get(src);
+      if (dimensions) return dimensions;
+      dimensionResolver.enqueue([{ src }]);
+      return null;
+    },
+    isSelected: (src) => selectedImages.has(getImageDedupKey(src)),
+    onSelectionChange: (target, checked) => {
+      const { src } = target;
       const key = getImageDedupKey(src);
       if (checked) {
-        pageSelectedImages.set(key, { src });
+        if (!imageCollection.get(src)) {
+          imageCollection.merge([imageCapture.createImageInfo(target)]);
+          currentImages = imageCollection.getSortedImages();
+        }
+        selectedImages.set(key, imageCollection.get(src));
       } else {
-        pageSelectedImages.delete(key);
+        selectedImages.delete(key);
       }
-      if (!imageSelector.setImageSelected(key, checked)) updateDownloadButton();
+      renderFilteredImages();
     },
   });
+  imageCapture.onImageFormatChanged = pageImageSelector.scheduleRescan;
 
   function syncPageSelectionMode() {
     if (pageSelectionToggle.checked) {
@@ -319,6 +336,54 @@ function normalizeGifQualityMode(mode) {
       pageImageSelector.stop();
     }
   }
+
+  function syncDeepCaptureMode(enabled) {
+    deepCaptureToggle.checked = enabled;
+    imageCapture.setDeep(enabled);
+    pageImageSelector.rescan();
+  }
+
+  function syncPageCheckboxSize(value) {
+    const size = normalizeCheckboxSize(value);
+    pageCheckboxSizeInput.value = String(size);
+    pageCheckboxSizeValue.textContent = size + ' px';
+    pageImageSelector.setCheckboxSize(size);
+    return size;
+  }
+
+  async function loadPageSetting(key, defaultValue) {
+    try {
+      return await getItem(key, defaultValue);
+    } catch (error) {
+      logger.warn('读取网页图片设置失败', error);
+      return defaultValue;
+    }
+  }
+
+  syncDeepCaptureMode((await loadPageSetting(DEEP_CAPTURE_KEY, false)) === true);
+  syncPageCheckboxSize(await loadPageSetting(PAGE_CHECKBOX_SIZE_KEY, DEFAULT_CHECKBOX_SIZE));
+  deepCaptureToggle.addEventListener('change', async () => {
+    const enabled = deepCaptureToggle.checked;
+    syncDeepCaptureMode(enabled);
+    try {
+      await setItem(DEEP_CAPTURE_KEY, enabled);
+    } catch (error) {
+      logger.warn('保存深度捕捉设置失败', error);
+      statusText.textContent = '保存深度捕捉设置失败';
+    }
+  });
+  pageCheckboxSizeInput.addEventListener('input', () => syncPageCheckboxSize(pageCheckboxSizeInput.valueAsNumber));
+  pageCheckboxSizeInput.addEventListener('change', async () => {
+    const size = syncPageCheckboxSize(pageCheckboxSizeInput.valueAsNumber);
+    try {
+      await setItem(PAGE_CHECKBOX_SIZE_KEY, size);
+    } catch (error) {
+      logger.warn('保存复选框大小失败', error);
+      statusText.textContent = '保存复选框大小失败';
+    }
+  });
+  deepCaptureToggle.disabled = false;
+  pageCheckboxSizeInput.disabled = false;
 
   try {
     pageSelectionToggle.checked = (await getItem(PAGE_SELECTION_ENABLED_KEY, false)) === true;
@@ -374,26 +439,34 @@ function normalizeGifQualityMode(mode) {
     }
   }
 
-  function updateSizeFilterSummary(visibleCount = null) {
+  function getPanelImages() {
+    const retained = [];
+    for (const [key, image] of selectedImages) {
+      const fresh = imageCollection.get(key);
+      if (fresh) selectedImages.set(key, fresh);
+      else retained.push(image);
+    }
+    return retained.length ? sortImagesByDomPath([...currentImages, ...retained]) : currentImages;
+  }
+
+  function updateSizeFilterSummary(images = getPanelImages(), visibleCount = null) {
     if (!sizeFilterSummary) return;
 
-    const displayed = visibleCount ?? filterImagesBySize(currentImages, sizeFilter).length;
-    const unknown = currentImages.filter((image) => !isKnownImageSize(image)).length;
-    sizeFilterSummary.textContent = `展示 ${displayed}/${currentImages.length} · 尺寸未知 ${unknown}`;
+    const displayed = visibleCount ?? filterImagesBySize(images, sizeFilter, selectedImages).length;
+    const unknown = images.filter((image) => !isKnownImageSize(image)).length;
+    sizeFilterSummary.textContent = `展示 ${displayed}/${images.length} · 尺寸未知 ${unknown}`;
   }
 
-  function requestUnknownDimensionResolution() {
-    dimensionResolver.enqueue(currentImages);
-  }
-
-  function renderFilteredImages({ preserveSelection = true } = {}) {
-    const visibleImages = filterImagesBySize(currentImages, sizeFilter);
-    imageSelector.render(visibleImages, {
-      preserveSelection,
-      pageSelectionKeys: pageSelectedImages.keys(),
-    });
-    updateSizeFilterSummary(visibleImages.length);
-    requestUnknownDimensionResolution();
+  function renderFilteredImages({ fromGrid = false, preserveScroll = true } = {}) {
+    const images = getPanelImages();
+    const visibleImages = filterImagesBySize(images, sizeFilter, selectedImages);
+    const previous = imageSelector.resources;
+    const sameImages = previous.length === visibleImages.length
+      && visibleImages.every((image, i) => previous[i] === image);
+    if (!fromGrid || !sameImages) imageSelector.render(visibleImages, { selectedKeys: selectedImages, preserveScroll });
+    updateSizeFilterSummary(images, visibleImages.length);
+    updateDownloadButton();
+    dimensionResolver.enqueue(images);
   }
 
   function scheduleFilteredRender() {
@@ -401,13 +474,19 @@ function normalizeGifQualityMode(mode) {
 
     filterRenderTimer = window.setTimeout(() => {
       filterRenderTimer = null;
-      renderFilteredImages({ preserveSelection: true });
+      renderFilteredImages();
     }, 100);
   }
 
   function handleDimensionsResolved(src, width, height) {
-    const updated = imageCollection.updateDimensions(src, width, height);
+    let updated = imageCollection.updateDimensions(src, width, height);
+    const retained = selectedImages.get(getImageDedupKey(src));
+    if (retained && (retained.width !== width || retained.height !== height)) {
+      Object.assign(retained, { width, height });
+      updated = true;
+    }
     imageSelector?.updateDimensions(src, width, height);
+    pageImageSelector.scheduleRefresh();
 
     if (!updated) return;
     if (isSizeFilterActive(sizeFilter)) {
@@ -426,7 +505,7 @@ function normalizeGifQualityMode(mode) {
 
     showSizeFilterErrors();
     sizeFilter = validation.settings;
-    renderFilteredImages({ preserveSelection: true });
+    renderFilteredImages();
     saveSizeFilter();
     return true;
   }
@@ -440,23 +519,24 @@ function normalizeGifQualityMode(mode) {
     sizeFilter = { ...DEFAULT_SIZE_FILTER };
     syncSizeFilterControls();
     showSizeFilterErrors();
-    renderFilteredImages({ preserveSelection: true });
+    renderFilteredImages();
     saveSizeFilter();
   }
 
   function scanAndUpdate({ replace = false, source = 'manual' } = {}) {
-    const scannedImages = imageCapture.getAllImages();
+    const scannedImages = imageCapture.getAllImages({ refreshCanvases: source !== 'auto' });
     const result = replace
       ? imageCollection.replace(scannedImages)
       : imageCollection.merge(scannedImages);
 
     if (result.changed || replace) {
       currentImages = imageCollection.getSortedImages();
-      renderFilteredImages({ preserveSelection: !replace });
+      renderFilteredImages({ preserveScroll: !replace });
     } else {
       updateSizeFilterSummary();
-      requestUnknownDimensionResolution();
+      dimensionResolver.enqueue(getPanelImages());
     }
+    if (source !== 'auto') pageImageSelector.rescan();
 
     logger.info('图片捕获完成', {
       source,
@@ -544,7 +624,6 @@ function normalizeGifQualityMode(mode) {
 
   // 全不选
   selectNoneBtn.addEventListener('click', () => {
-    pageSelectedImages.clear();
     imageSelector.selectNone();
   });
 
@@ -552,8 +631,8 @@ function normalizeGifQualityMode(mode) {
     dimensionResolver.reset();
     imageCollection.clear();
     currentImages = [];
-    pageSelectedImages.clear();
-    renderFilteredImages({ preserveSelection: false });
+    selectedImages.clear();
+    renderFilteredImages({ preserveScroll: false });
     statusText.textContent = autoCaptureController.active
       ? '已清空捕获，自动捕获将继续累计'
       : '已清空捕获图片';
@@ -575,12 +654,16 @@ function normalizeGifQualityMode(mode) {
       await setItem(PAGE_SELECTION_ENABLED_KEY, false);
       pageSelectionToggle.checked = false;
       syncPageSelectionMode();
+      await setItem(DEEP_CAPTURE_KEY, false);
+      syncDeepCaptureMode(false);
+      await setItem(PAGE_CHECKBOX_SIZE_KEY, DEFAULT_CHECKBOX_SIZE);
+      syncPageCheckboxSize(DEFAULT_CHECKBOX_SIZE);
       await setItem(DOWNLOADED_HISTORY_KEY, []);
       sizeFilter = { ...DEFAULT_SIZE_FILTER };
       await setItem(SIZE_FILTER_KEY, sizeFilter);
       syncSizeFilterControls();
       showSizeFilterErrors();
-      renderFilteredImages({ preserveSelection: true });
+      renderFilteredImages();
       updateDownloadedCount(downloadedCountText);
       statusText.textContent = '存储已清除';
       logger.info('图片脚本存储已清除');
@@ -592,12 +675,12 @@ function normalizeGifQualityMode(mode) {
 
   // 下载
   downloadBtn.addEventListener('click', () => {
-    if (downloadSelection.size === 0) {
+    if (selectedImages.size === 0) {
       alert('请先选择要下载的图片');
       return;
     }
 
-    const imagesToDownload = Array.from(downloadSelection.values());
+    const imagesToDownload = Array.from(selectedImages.values());
     const prefix = prefixInput.value || getDefaultPrefix();
 
     logger.info('开始下载选中图片', {
@@ -645,13 +728,9 @@ function normalizeGifQualityMode(mode) {
 
   // 更新下载按钮状态
   function updateDownloadButton() {
-    downloadSelection = new Map(selectedImages.map((image) => [getImageDedupKey(image.src), image]));
-    for (const [key, image] of pageSelectedImages) {
-      if (!downloadSelection.has(key)) downloadSelection.set(key, image);
-    }
     pageImageSelector.syncSelection();
 
-    const count = downloadSelection.size;
+    const count = selectedImages.size;
     downloadBtn.disabled = count === 0;
     downloadBtn.textContent = count === 0 ? '下载选中' : `下载选中 (${count})`;
   }

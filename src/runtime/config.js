@@ -24,6 +24,8 @@ export const config = {
       gifQualityMode: 'imageDownloader_gif_quality_mode',
       sizeFilter: 'imageDownloader_size_filter',
       pageSelectionEnabled: 'imageDownloader_page_selection_enabled',
+      pageCheckboxSize: 'imageDownloader_page_checkbox_size',
+      deepCapture: 'imageDownloader_deep_capture',
     },
     autoCapture: {
       minScanInterval: 200,

@@ -115,6 +115,10 @@ export class ImageCollection {
     return sortImagesByDomPath(Array.from(this.records.values()));
   }
 
+  get(src) {
+    return this.records.get(getImageDedupKey(src));
+  }
+
   updateDimensions(src, width, height) {
     const record = this.records.get(getImageDedupKey(src));
     const nextWidth = Number(width);

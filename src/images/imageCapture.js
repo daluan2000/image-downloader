@@ -1,102 +1,186 @@
-/**
- * 图片捕获模块
- * 获取当前页面中的所有图片
- */
 import { enhanceImageUrl } from './imageEnhancers.js';
+import { ImageFormatResolver } from './imageFormatResolver.js';
+import {
+  getComposedParent, getElementWindow, parseCssImages, parseSrcset, splitCssLayers, walkImageRoots,
+} from './imageSources.js';
 import { normalizeCapturedImageUrl } from './imageUrl.js';
 
 const DOWNLOADER_UI_SELECTOR = '#id-panel, #id-floating-btn, #id-page-image-overlay';
-const CAPTURE_TYPES = ['img', 'svg-image', 'background', 'source', 'lazy', 'media-poster', 'icon'];
 const ORIGINAL_ATTRIBUTES = ['data-original', 'data-src-hq'];
 export const LAZY_IMAGE_ATTRIBUTES = [
   'data-src', 'data-original', 'data-lazy', 'data-srcset', 'data-lazy-src', 'data-src-hq',
-  'data:image', 'data-ks-lazyload', 'data-url', 'data-ks-observersrc',
+  'data:image', 'data-image', 'data-ks-lazyload', 'data-url', 'data-ks-observersrc',
 ];
 
-function getLazyImageValue(element, attribute) {
-  const value = element.getAttribute(attribute)?.trim();
-  if (value && attribute === 'data-srcset') {
-    if (value.startsWith('data:')) return value.split(/\s+/, 1)[0];
-    return value.split(/[,\s]/, 1)[0];
-  }
-  return value;
+const visibleImageTypes = new Set(['img', 'svg-image', 'embedded-image', 'canvas', 'media-poster', 'background', 'css-image']);
+const IMAGE_LINK_PATH = /\.(?:apng|avif|bmp|gif|heic|heif|ico|jpe?g|jfif|jxl|png|svgz?|tiff?|a?webp)(?:[?#]|$)/i;
+
+function isImageElement(element) {
+  return element.localName === 'img'
+    || (element.localName === 'input' && element.getAttribute('type')?.toLowerCase() === 'image');
 }
 
-function getSrcsetEntries(srcset = '') {
-  return srcset.split(',').map((entry) => {
-    const [url, descriptor] = entry.trim().split(/\s+/);
-    const size = /^(\d+(?:\.\d+)?)([wx])$/.exec(descriptor);
-    return { url, value: Number(size?.[1] ?? 1), unit: size?.[2] ?? 'x' };
-  });
+function getSvgHref(element) {
+  return element.href?.baseVal || element.getAttribute('href') || element.getAttribute('xlink:href');
+}
+
+function getSrcset(element) {
+  return parseSrcset(element.srcset || element.getAttribute('srcset'));
+}
+
+function getLazySrcset(element) {
+  return parseSrcset(element.getAttribute('data-srcset'));
+}
+
+function isSupportedCssMime(mime) {
+  return !mime || /^image\/(?:svg\+xml|png|apng|gif|jpeg|jfif|bmp|x-icon|vnd\.microsoft\.icon|webp|avif)$/i.test(mime);
 }
 
 export class ImageCapture {
-  /**
-   * 获取当前页面所有图片
-   * @returns {Array} 图片列表
-   */
-  getAllImages() {
-    const imagesByUrl = new Map();
-    // 同一轮中大量图片通常共享祖先，缓存可避免重复计算 path 片段。
-    this.pathSegmentCache = new WeakMap();
-    const candidatesByType = new Map(CAPTURE_TYPES.map((type) => [type, []]));
-    for (const element of document.querySelectorAll('*')) {
-      for (const candidate of this.getImageCandidates(element)) {
-        candidatesByType.get(candidate.type).push({ ...candidate, element });
-      }
+  constructor() {
+    this.deep = false;
+    this.canvasSnapshots = new WeakMap();
+    this.formats = new ImageFormatResolver(() => this.onImageFormatChanged?.());
+  }
+
+  setDeep(enabled) {
+    this.deep = Boolean(enabled);
+  }
+
+  getRoots() {
+    return walkImageRoots(document, this.deep, (element) => this.isDownloaderUiElement(element));
+  }
+
+  *getElements() {
+    for (const root of this.getRoots()) {
+      yield* root.querySelectorAll('*');
     }
-    for (const candidates of candidatesByType.values()) {
-      for (const { src, type, element } of candidates) {
-        imagesByUrl.set(src, this.createImageInfo(src, type, element));
+  }
+
+  getAllImages({ refreshCanvases = false } = {}) {
+    const imagesByUrl = new Map();
+    this.pathSegmentCache = new WeakMap();
+    try {
+      for (const element of this.getElements()) {
+        for (const candidate of this.getImageCandidates(element, { capture: true, refreshCanvases })) {
+          const image = this.createImageInfo(candidate, element);
+          const previous = imagesByUrl.get(image.src);
+          if (previous && !image.width) {
+            image.width = previous.width;
+            image.height = previous.height;
+          }
+          imagesByUrl.set(image.src, image);
+
+          const enhanced = this.getEnhancedSrc(candidate.src);
+          if (enhanced && !imagesByUrl.has(enhanced)) {
+            imagesByUrl.set(enhanced, this.createImageInfo({ type: 'enhanced', src: enhanced }, element));
+          }
+        }
       }
+    } finally {
+      this.pathSegmentCache = null;
     }
     return [...imagesByUrl.values()];
   }
 
-  getImageCandidates(element) {
+  getImageCandidates(element, { capture = false, refreshCanvases = false } = {}) {
     if (this.isDownloaderUiElement(element)) return [];
 
     const candidates = [];
-    const { localName } = element;
-    const add = (src, type) => {
-      if (this.isValidImage(src)) candidates.push({ src, type });
+    const add = (url, type, details = {}) => {
+      const src = this.getImageSrc(url, element);
+      if (src) candidates.push({ src, type, ...details });
     };
-    if (localName === 'img') {
-      add(this.getImageElementSrc(element), 'img');
+    const addSrcset = (entries, type, mime) => {
+      for (const { url, density, unit } of entries) add(url, type, { density, unit, mime });
+    };
+
+    const { localName } = element;
+    if (isImageElement(element)) {
+      const displayed = this.getImageElementSrc(element);
+      add(displayed, 'img', { slot: 'image', displayed: true });
+      add(element.src || element.getAttribute('src'), 'img');
+      addSrcset(getSrcset(element), 'source');
+      const linked = this.getLinkedOriginal(element);
+      if (linked) add(linked.src, 'linked-image', { mime: linked.mime });
     } else if (localName === 'image') {
-      add(this.getImageSrc(element.href?.baseVal || element.getAttribute('href') || element.getAttribute('xlink:href')), 'svg-image');
-    } else if (localName === 'source') {
-      add(this.getImageSrc(getSrcsetEntries(element.srcset)[0].url), 'source');
+      add(getSvgHref(element), 'svg-image', { slot: 'image', displayed: true });
+    } else if (localName === 'object' || localName === 'embed') {
+      const mime = element.getAttribute('type');
+      if (/^image\//i.test(mime)) {
+        const attribute = localName === 'object' ? 'data' : 'src';
+        add(element.getAttribute(attribute), 'embedded-image', { slot: 'image', displayed: true, mime });
+      }
+    } else if (localName === 'source' && element.parentElement?.localName === 'picture') {
+      addSrcset(getSrcset(element), 'source', element.type || element.getAttribute('type'));
     } else if (localName === 'video' || localName === 'audio') {
-      add(this.getImageSrc(element.getAttribute('poster')), 'media-poster');
-    } else if (localName === 'link' && element.matches('link[rel*="icon"], link[rel*="image"]')) {
-      add(this.getImageSrc(element.href), 'icon');
+      add(element.getAttribute('poster'), 'media-poster', { slot: 'image', displayed: true });
+    } else if (localName === 'link' && element.matches('link[rel*="icon"], link[rel*="image"], link[as="image"]')) {
+      add(element.href, 'icon');
+      addSrcset(parseSrcset(element.getAttribute('imagesrcset')), 'source');
     }
 
-    const { backgroundImage } = window.getComputedStyle(element);
-    if (backgroundImage && backgroundImage !== 'none') {
-      for (const url of this.extractUrls(backgroundImage)) {
-        add(this.getImageSrc(url), 'background');
+    const view = getElementWindow(element);
+    const addCss = (style, property, type, pseudo = '') => {
+      if (!style[property] || style[property] === 'none' || style.display === 'none') return;
+      splitCssLayers(style[property]).forEach((layer, index) => {
+        const images = parseCssImages(layer);
+        const active = images.filter(({ mime }) => isSupportedCssMime(mime))
+          .sort((a, b) => a.density - b.density);
+        const displayed = active.find(({ density }) => density >= (view.devicePixelRatio || 1)) || active.at(-1);
+        for (const image of images) {
+          add(image.url, type, {
+            slot: (pseudo || 'element') + ':' + property + ':' + index,
+            pseudo, property, layerIndex: index, density: image.density,
+            mime: image.mime, displayed: image === displayed,
+          });
+        }
+      });
+    };
+    const style = view.getComputedStyle(element);
+    addCss(style, 'backgroundImage', 'background');
+
+    if (this.deep) {
+      if (capture && localName === 'svg' && !element.ownerSVGElement) {
+        add(this.snapshotSvg(element), 'inline-svg');
+      } else if (localName === 'canvas') {
+        add(this.snapshotCanvas(element, refreshCanvases), 'canvas', { slot: 'image', displayed: true });
+      } else if (localName === 'use' && capture) {
+        const href = getSvgHref(element);
+        if (href && !href.startsWith('#')) add(href, 'svg-image');
+      }
+      addCss(style, 'content', 'css-image');
+      addCss(style, 'borderImageSource', 'css-image');
+      if (style.display === 'list-item') addCss(style, 'listStyleImage', 'css-image');
+      for (const pseudo of ['::before', '::after']) {
+        const pseudoStyle = view.getComputedStyle(element, pseudo);
+        if (!pseudoStyle.content || ['none', 'normal'].includes(pseudoStyle.content)) continue;
+        if (!capture && ['hidden', 'collapse'].includes(pseudoStyle.visibility)) continue;
+        addCss(pseudoStyle, 'backgroundImage', 'background', pseudo);
+        addCss(pseudoStyle, 'content', 'css-image', pseudo);
+        addCss(pseudoStyle, 'borderImageSource', 'css-image', pseudo);
       }
     }
+
     for (const attribute of LAZY_IMAGE_ATTRIBUTES) {
-      const value = getLazyImageValue(element, attribute);
-      if (value) add(this.getImageSrc(value), 'lazy');
+      if (attribute === 'data-srcset') {
+        addSrcset(getLazySrcset(element), 'lazy', element.localName === 'source' ? element.type : undefined);
+      } else {
+        add(element.getAttribute(attribute), 'lazy');
+      }
     }
     return candidates;
   }
 
-  getImageElementSrc(img) {
-    if (this.isDownloaderUiElement(img)) return null;
-
-    for (const value of [img.currentSrc, img.src]) {
-      const src = this.getImageSrc(value);
-      if (this.isValidImage(src)) return src;
+  getImageElementSrc(image) {
+    for (const value of [image.currentSrc, image.src, image.getAttribute('src')]) {
+      const src = this.getImageSrc(value, image);
+      if (src) return src;
     }
-
     for (const attribute of LAZY_IMAGE_ATTRIBUTES) {
-      const src = this.getImageSrc(getLazyImageValue(img, attribute));
-      if (this.isValidImage(src)) return src;
+      const value = attribute === 'data-srcset' ? getLazySrcset(image)[0]?.url : image.getAttribute(attribute);
+      const src = this.getImageSrc(value, image);
+      if (src) return src;
     }
     return null;
   }
@@ -104,264 +188,233 @@ export class ImageCapture {
   getPageImageTargets(element, posterVisible = true) {
     const candidates = this.getImageCandidates(element);
     const targets = new Map();
-    const visual = candidates.find(({ type }) => (
-      type === 'img' || type === 'svg-image' ||
-      (type === 'media-poster' && element.localName === 'video' && posterVisible)
-    ));
-    if (visual) {
-      const src = visual.type === 'img' ? this.getPreferredImageSrc(element, visual.src) : visual.src;
-      targets.set('image', src);
-    }
+    const probeSvg = Boolean(element.ownerDocument?.defaultView);
+    for (const visual of candidates) {
+      const { slot, src, type, mime } = visual;
+      if (!visual.displayed || !visibleImageTypes.has(type) || targets.has(slot)) continue;
+      if (type === 'media-poster' && (element.localName !== 'video' || !posterVisible)) continue;
+      if (type === 'img' && element.complete && element.naturalWidth === 0) continue;
+      if (!this.formats.canSelect(src, mime, probeSvg)) continue;
 
-    const urls = new Set(visual ? [visual.src, targets.get('image')] : []);
-    const backgrounds = new Set(candidates.filter(({ type }) => type === 'background').map(({ src }) => src));
-    const originalBackground = !visual && backgrounds.size === 1 ? this.getExplicitOriginal(element) : null;
-    for (const src of backgrounds) {
-      if (!urls.has(src)) targets.set(`background:${src}`, originalBackground || src);
+      const isRaster = (url, mimeType) => this.formats.canSelect(url, mimeType, probeSvg);
+      const sameSlot = candidates.filter((candidate) => candidate.slot === slot);
+      const onlyBackground = type === 'background' && !visual.pseudo
+        && !candidates.some((candidate) => candidate.slot && candidate.slot !== slot);
+      let original = type === 'img' || onlyBackground ? this.getExplicitOriginal(element) : null;
+      if (!original && type === 'img') original = this.getWrapperOriginal(element);
+      const enhanced = this.getEnhancedSrc(src);
+      const linked = candidates.find(({ type }) => type === 'linked-image');
+      let preferred = src;
+      if (original !== src && isRaster(original)) {
+        preferred = original;
+      } else if (linked && linked.src !== src && isRaster(linked.src, linked.mime)) {
+        preferred = linked.src;
+      } else if (isRaster(enhanced)) {
+        preferred = enhanced;
+      } else if (type === 'img') {
+        preferred = this.getPreferredResponsiveSrc(element, src, isRaster);
+      } else if (sameSlot.length > 1) {
+        const best = sameSlot
+          .filter((candidate) => isSupportedCssMime(candidate.mime) && isRaster(candidate.src, candidate.mime))
+          .sort((a, b) => b.density - a.density)[0];
+        if (best) preferred = best.src;
+      }
+      targets.set(slot, { ...visual, src: preferred, displayedSrc: src, element });
     }
     return targets;
   }
 
   getExplicitOriginal(element) {
     for (const attribute of ORIGINAL_ATTRIBUTES) {
-      const src = this.getImageSrc(getLazyImageValue(element, attribute));
-      if (this.isValidImage(src)) return src;
+      const src = this.getImageSrc(element.getAttribute(attribute), element);
+      if (src) return src;
     }
     return null;
   }
 
-  getPreferredImageSrc(image, displayedSrc) {
-    const picture = image.parentElement?.localName === 'picture' ? image.parentElement : null;
-    let original = this.getExplicitOriginal(image);
+  getWrapperOriginal(image) {
     const wrapper = image.parentElement?.closest('[data-original], [data-src-hq]');
-    if (!original && wrapper) {
-      const previews = wrapper.querySelectorAll('img');
-      const background = window.getComputedStyle(wrapper).backgroundImage;
-      if (previews.length === 1 && previews[0] === image && (!background || background === 'none')) {
-        original = this.getExplicitOriginal(wrapper);
-      }
+    if (!wrapper) return null;
+    const previews = wrapper.querySelectorAll('img');
+    const { backgroundImage } = getElementWindow(wrapper).getComputedStyle(wrapper);
+    if (previews.length === 1 && previews[0] === image && (!backgroundImage || backgroundImage === 'none')) {
+      return this.getExplicitOriginal(wrapper);
     }
-    if (original) return original;
+    return null;
+  }
 
-    const sources = picture ? [...picture.children].filter((child) => child.localName === 'source') : [];
-    const lists = sources
-      .filter((source) => !source.media || window.matchMedia(source.media).matches)
-      .map((source) => getSrcsetEntries(source.srcset));
-    const lazySrcset = image.getAttribute('data-srcset');
-    if (lazySrcset && !lazySrcset.startsWith('data:')) lists.push(getSrcsetEntries(lazySrcset));
-    const matchingLists = lists.flatMap((entries) => {
-      const current = entries.find(({ url }) => this.getImageSrc(url) === displayedSrc);
-      return current ? [{ current, first: entries[0] }] : [];
-    });
-    if (matchingLists.length === 1) {
-      const [{ first, current }] = matchingLists;
-      const captured = this.getImageSrc(first.url);
-      if (first.unit === current.unit && first.value > current.value && this.isValidImage(captured)) {
-        return captured;
-      }
+  getLinkedOriginal(image) {
+    const link = image.closest('a[href]');
+    if (!link) return null;
+    const images = link.querySelectorAll('img, input[type="image"]');
+    if (images.length !== 1 || images[0] !== image) return null;
+    const src = this.getImageSrc(link.href || link.getAttribute('href'), link);
+    const mime = link.getAttribute('type');
+    return src && (/^image\//i.test(mime) || IMAGE_LINK_PATH.test(src) || src.startsWith('data:image/'))
+      ? { src, mime }
+      : null;
+  }
+
+  getPreferredResponsiveSrc(image, displayedSrc, isRaster) {
+    const picture = image.parentElement?.localName === 'picture' ? image.parentElement : null;
+    const view = getElementWindow(image);
+    const lists = [];
+    for (const source of picture?.children ?? []) {
+      if (source.localName !== 'source' || (source.media && !view.matchMedia(source.media).matches)) continue;
+      lists.push([source, getSrcset(source)], [source, getLazySrcset(source)]);
+    }
+    lists.push([image, getSrcset(image)], [image, getLazySrcset(image)]);
+
+    for (const [element, entries] of lists) {
+      const candidates = entries.map((entry) => ({ ...entry, src: this.getImageSrc(entry.url, element) }));
+      const displayed = candidates.find(({ src }) => src === displayedSrc);
+      if (!displayed) continue;
+      const best = candidates
+        .filter(({ src, unit }) => unit === displayed.unit && isRaster(src, element.type))
+        .sort((a, b) => b.density - a.density)[0];
+      if (best?.density > displayed.density) return best.src;
+      return displayedSrc;
+    }
+    const lazyImage = this.getImageSrc(image.getAttribute('data-src'), image);
+    if (displayedSrc.startsWith('data:') && image.naturalWidth <= 2 && image.naturalHeight <= 2) {
+      const lazy = getLazySrcset(image).sort((a, b) => b.density - a.density)
+        .map(({ url }) => this.getImageSrc(url, image)).find((src) => isRaster(src));
+      return lazy || (isRaster(lazyImage) ? lazyImage : displayedSrc);
+    }
+    if (displayedSrc === this.getImageSrc(image.src, image)) {
+      const responsive = getSrcset(image).sort((a, b) => b.density - a.density)
+        .map(({ url }) => this.getImageSrc(url, image)).find((src) => isRaster(src));
+      return responsive || displayedSrc;
     }
     return displayedSrc;
   }
 
-  /**
-   * 从 URL 中提取真实路径
-   * @param {string} url - 可能包含参数的 URL
-   * @returns {string|null} 清理后的 URL
-   */
-  getImageSrc(url) {
-    if (!url || typeof url !== 'string') return null;
+  getImageSrc(url, element) {
+    if (typeof url !== 'string' || !url.trim()) return null;
+    const src = normalizeCapturedImageUrl(url.trim(), element?.baseURI || element?.ownerDocument?.baseURI || window.location.href);
+    if (!src || !/^(?:https?:|blob:|data:image\/)/i.test(src)) return null;
+    return src;
+  }
 
-    // 跳过 data URI（除非是 SVG）
-    if (url.startsWith('data:')) {
-      // 只保留 SVG data URI
-      if (!url.startsWith('data:image/svg')) {
-        return null;
+  getEnhancedSrc(src) {
+    if (!/^https?:/i.test(src)) return null;
+    const fragment = src.indexOf('#');
+    const base = fragment < 0 ? src : src.slice(0, fragment);
+    const enhanced = enhanceImageUrl(base);
+    if (enhanced === base) return null;
+    const candidate = this.getImageSrc(enhanced + (fragment < 0 ? '' : src.slice(fragment)));
+    return candidate !== src ? candidate : null;
+  }
+
+  snapshotSvg(svg) {
+    if (!svg.cloneNode || typeof XMLSerializer === 'undefined') return null;
+    const clone = svg.cloneNode(true);
+    const originals = [svg, ...svg.querySelectorAll('*')];
+    const copies = [clone, ...clone.querySelectorAll('*')];
+    const view = getElementWindow(svg);
+    const box = svg.getBoundingClientRect();
+    if (box.width > 0 && box.height > 0) {
+      const width = clone.getAttribute('width');
+      const height = clone.getAttribute('height');
+      if (!width || width.endsWith('%')) clone.setAttribute('width', String(box.width));
+      if (!height || height.endsWith('%')) clone.setAttribute('height', String(box.height));
+    }
+    const properties = ['display', 'visibility', 'color', 'fill', 'fill-opacity', 'stroke',
+      'stroke-width', 'stroke-opacity', 'opacity', 'font-family', 'font-size', 'font-weight',
+      'filter', 'clip-path', 'mask', 'marker-start', 'marker-mid', 'marker-end'];
+    const documentUrl = svg.ownerDocument.URL.split('#', 1)[0];
+    const references = new Set();
+    const localize = (value) => value.replace(/url\(["']?([^"')]+)["']?\)/g, (match, url) => {
+      if (!url.startsWith('#') && url.split('#', 1)[0] !== documentUrl) return match;
+      const fragment = url.slice(url.indexOf('#') + 1);
+      if (!fragment || !url.includes('#')) return match;
+      references.add(fragment);
+      return 'url(#' + fragment + ')';
+    });
+    for (const [index, original] of originals.entries()) {
+      const computed = view.getComputedStyle(original);
+      for (const property of properties) {
+        const value = computed.getPropertyValue(property);
+        if (value) copies[index].style?.setProperty(property, localize(value));
+      }
+      const href = getSvgHref(original);
+      if (href?.startsWith('#')) references.add(href.slice(1));
+    }
+    const root = svg.getRootNode();
+    const defs = svg.ownerDocument.createElementNS('http://www.w3.org/2000/svg', 'defs');
+    for (const id of references) {
+      const definition = root.getElementById?.(id);
+      if (!definition || svg.contains(definition) || definition.contains(svg)) continue;
+      const copy = definition.cloneNode(true);
+      defs.append(copy);
+      for (const child of [copy, ...copy.querySelectorAll('*')]) {
+        const href = getSvgHref(child);
+        if (href?.startsWith('#')) references.add(href.slice(1));
       }
     }
-
-    // 跳过 base64
-    if (url.includes(';base64,')) {
-      return null;
-    }
-
-    // 跳过空 URL
-    if (!url.trim()) return null;
-
-    // 跳过占位符/默认图
-    const placeholderPatterns = [
-      'placeholder', 'default', 'blank', 'transparent',
-      'data:image/gif', 'loading', 'lazy'
-    ];
-    if (placeholderPatterns.some(p => url.toLowerCase().includes(p)) && !url.match(/\.(jpg|jpeg|png|webp|gif|svg|awebp|avif|bmp)/i)) {
-      return null;
-    }
-
-    // 清理 URL，保留查询参数（对于字节等平台很重要）
-    let cleanUrl = url.split('#')[0].trim();
-
-    // 统一协议相对地址和页面相对地址，避免同一资源产生多个 URL 形式。
-    cleanUrl = normalizeCapturedImageUrl(cleanUrl, window.location.href);
-    if (!cleanUrl) return null;
-
-    // 应用网站特定的增强规则
-    cleanUrl = enhanceImageUrl(cleanUrl);
-
-    return cleanUrl;
+    if (defs.children.length) clone.prepend(defs);
+    const serialized = new XMLSerializer().serializeToString(clone);
+    return 'data:image/svg+xml,' + encodeURIComponent(serialized);
   }
 
-  /**
-   * 从 CSS 属性中提取 URL
-   * @param {string} bgImage - background-image 属性值
-   * @returns {string[]} URL 列表
-   */
-  extractUrls(bgImage) {
-    const urls = [];
-    const regex = /url\s*\(\s*(?:"([^"]*)"|'([^']*)'|([^'")\s]+))\s*\)/g;
-    let match;
-    while ((match = regex.exec(bgImage)) !== null) {
-      urls.push(match[1] ?? match[2] ?? match[3]);
-    }
-    return urls;
-  }
-
-  /**
-   * 检查是否是有效图片 URL
-   * @param {string} src - 图片 URL
-   * @returns {boolean}
-   */
-  isValidImage(src) {
-    if (!src || typeof src !== 'string') return false;
-
-    const value = src.trim();
-    if (!value) return false;
-
-    const lowerValue = value.toLowerCase();
-
-    // 明确排除非资源协议
-    if (
-      lowerValue.startsWith('javascript:') ||
-      lowerValue.startsWith('vbscript:') ||
-      lowerValue.startsWith('mailto:') ||
-      lowerValue.startsWith('tel:')
-    ) {
-      return false;
-    }
-
-    // data URL 仅保留 image 类型
-    if (lowerValue.startsWith('data:')) {
-      return lowerValue.startsWith('data:image/');
-    }
-
-    // blob URL 由页面上下文生成，按有效图片处理
-    if (lowerValue.startsWith('blob:')) {
-      return true;
-    }
-
-    // 仅校验资源协议，不按域名/后缀做过滤
+  snapshotCanvas(canvas, refresh) {
+    const { width, height } = canvas;
+    if (!width || !height || !canvas.toDataURL) return null;
+    const cached = this.canvasSnapshots.get(canvas);
+    if (!refresh && cached?.width === width && cached.height === height) return cached.src;
+    let src = null;
     try {
-      const parsed = new URL(value, window.location.href);
-      return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+      const data = canvas.toDataURL('image/png');
+      if (data.startsWith('data:image/')) src = data;
     } catch {
-      return false;
+      // Canvas export is unavailable when cross-origin drawing has tainted it.
     }
+    this.canvasSnapshots.set(canvas, { width, height, src });
+    return src;
   }
 
-  /**
-   * 创建图片信息对象
-   * @param {string} src - 图片地址
-   * @param {string} type - 图片类型
-   * @param {HTMLElement} element - 来源元素
-   * @returns {object} 图片信息
-   */
-  createImageInfo(src, type, element) {
-    const domMetadata = this.getDomMetadata(element);
-    const naturalWidth = Number(element?.naturalWidth);
-    const naturalHeight = Number(element?.naturalHeight);
-
+  createImageInfo(candidate, element = candidate.element) {
+    const { src, type, displayed } = candidate;
+    const matchesDisplay = displayed && (!candidate.displayedSrc || candidate.displayedSrc === src);
+    const width = matchesDisplay && type === 'img' ? element.naturalWidth : type === 'canvas' ? element.width : 0;
+    const height = matchesDisplay && type === 'img' ? element.naturalHeight : type === 'canvas' ? element.height : 0;
     return {
-      src,
-      type,
+      src, type,
       alt: element?.alt || '',
-      width: Number.isFinite(naturalWidth) && naturalWidth > 0 ? naturalWidth : 0,
-      height: Number.isFinite(naturalHeight) && naturalHeight > 0 ? naturalHeight : 0,
+      width: Number(width) || 0,
+      height: Number(height) || 0,
       fileSize: null,
-      element: element,
-      ...domMetadata,
+      element,
+      ...this.getDomMetadata(element),
     };
   }
 
-  /**
-   * 排除下载器自身的面板、悬浮按钮和其中生成的缩略图。
-   */
   isDownloaderUiElement(element) {
-    return Boolean(element?.closest?.(DOWNLOADER_UI_SELECTOR));
+    for (let current = element; current?.closest; current = current.getRootNode?.().host) {
+      if (current.closest(DOWNLOADER_UI_SELECTOR)) return true;
+    }
+    return false;
   }
 
-  /**
-   * 创建带同级序号的结构化 DOM path。
-   */
   getDomMetadata(element) {
-    if (!(element instanceof Element)) {
-      return {
-        domPath: [],
-      };
+    const domPath = [];
+    for (let node = element; node?.localName; node = getComposedParent(node)) {
+      domPath.push(this.getPathSegment(node));
     }
-
-    const nodes = [];
-    let current = element;
-    while (current instanceof Element) {
-      nodes.push(current);
-      current = current.parentElement;
-    }
-    nodes.reverse();
-
-    return {
-      domPath: nodes.map((node) => this.getPathSegment(node)),
-    };
+    return { domPath: domPath.reverse() };
   }
 
   getPathSegment(element) {
     const cached = this.pathSegmentCache?.get(element);
     if (cached) return cached;
 
-    const tagName = String(element.tagName || 'element').toLowerCase();
+    const tagName = String(element.tagName || element.localName).toLowerCase();
     let siblingIndex = 1;
-    let sibling = element.previousElementSibling;
-
-    while (sibling) {
+    for (let sibling = element.previousElementSibling; sibling; sibling = sibling.previousElementSibling) {
       if (sibling.tagName === element.tagName) siblingIndex += 1;
-      sibling = sibling.previousElementSibling;
     }
-
-    const segment = `${tagName}:nth-of-type(${siblingIndex})`;
+    const segment = tagName + ':nth-of-type(' + siblingIndex + ')';
     this.pathSegmentCache?.set(element, segment);
     return segment;
-  }
-
-  /**
-   * 获取图片文件大小
-   * @param {string} url - 图片 URL
-   * @returns {Promise<number>} 文件大小（字节）
-   */
-  async getFileSize(url) {
-    try {
-      const response = await fetch(url, { method: 'HEAD' });
-      const contentLength = response.headers.get('content-length');
-      return contentLength ? parseInt(contentLength, 10) : null;
-    } catch {
-      return null;
-    }
-  }
-
-  /**
-   * 格式化文件大小
-   * @param {number} bytes - 字节数
-   * @returns {string} 格式化后的字符串
-   */
-  formatFileSize(bytes) {
-    if (!bytes) return '';
-    if (bytes < 1024) return bytes + ' B';
-    if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KB';
-    return (bytes / (1024 * 1024)).toFixed(1) + ' MB';
   }
 }

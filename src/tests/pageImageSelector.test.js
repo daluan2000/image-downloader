@@ -150,6 +150,7 @@ function setup(t) {
     backgroundColor: 'rgba(0, 0, 0, 0)', backgroundImage: 'none',
     boxShadow: 'none', borderStyle: 'none', content: 'none', ...element.style,
   });
+  coarsePointer.matches = true;
   window.matchMedia = () => coarsePointer;
   window.requestAnimationFrame = (callback) => {
     frames.set(++nextFrame, callback);
@@ -186,9 +187,10 @@ function setup(t) {
     isDownloaderUi: (element) => (
       element?.id === 'id-panel' || element?.parentElement?.id === 'id-panel'
     ),
-    getTargets: (image) => new Map(image.localName === 'img' && image.src ? [['image', image.src]] : []),
+    getRoots: () => [document],
+    getTargets: (image) => new Map(image.localName === 'img' && image.src ? [['image', { src: image.src }]] : []),
     isSelected: (src) => selected.has(src),
-    onSelectionChange: (src, checked) => {
+    onSelectionChange: ({ src }, checked) => {
       changes.push({ src, checked });
       if (checked) selected.add(src);
       else selected.delete(src);
@@ -429,11 +431,11 @@ test('the periodic scan finds additions, repairs missed viewport changes, and pr
   assert.equal(selector.controls.size, 0);
 });
 
-test('a lazy thumbnail gains a checkbox when its source list becomes available', (t) => {
+test('a lazy thumbnail gets one checkbox for the largest candidate when the image URL is available', (t) => {
   const { selector, appendImage, flush } = setup(t);
   const capture = new ImageCapture();
   selector.getTargets = (element) => capture.getPageImageTargets(element);
-  const image = appendImage(0, 'data:image/gif;base64,placeholder');
+  const image = appendImage(0, '');
   selector.start();
   selector.intersectionObserver.notify([{ target: image, isIntersecting: true }]);
   flush();
@@ -442,7 +444,7 @@ test('a lazy thumbnail gains a checkbox when its source list becomes available',
   image.setAttribute('data-srcset', '/thumb.jpg 320w, /full.jpg 1024w');
   selector.mutationObserver.notify([{ type: 'attributes', target: image }]);
   flush();
-  assert.equal(getControl(selector, image)?.src, 'https://example.test/thumb.jpg');
+  assert.equal(getControl(selector, image)?.src, 'https://example.test/full.jpg');
 });
 
 test('stylesheet backgrounds and separate layers are captured and gain separate controls', (t) => {
@@ -496,8 +498,8 @@ test('one checkbox selects the original while capture retains the preview resour
   selector.start();
   flush();
 
-  assert.deepEqual(capture.getAllImages().map(({ src }) => src), [
-    'https://example.test/preview.jpg', 'https://example.test/other-preview.jpg', 'https://example.test/original.jpg',
+  assert.deepEqual(capture.getAllImages().map(({ src }) => src).sort(), [
+    'https://example.test/original.jpg', 'https://example.test/other-preview.jpg', 'https://example.test/preview.jpg',
   ]);
   assert.equal(selector.controls.get(image).size, 1);
   const control = getControl(selector, image);
@@ -528,7 +530,7 @@ test('a picture uses a larger captured candidate from the matching responsive so
   assert.ok(capture.getAllImages().some(({ src }) => src === getControl(selector, image).src));
 });
 
-test('a visible sliver keeps its checkbox until the image is fully covered', (t) => {
+test('a visible sliver shrinks the checkbox until the image is fully covered', (t) => {
   const { document, window, selector, appendImage, flush, changes } = setup(t);
   const image = appendImage();
   const panel = document.createElement('div');
@@ -540,7 +542,8 @@ test('a visible sliver keeps its checkbox until the image is fully covered', (t)
   flush();
 
   const control = getControl(selector, image);
-  assert.equal(control.label.style.width, '18px');
+  assert.ok(parseFloat(control.label.style.width) > 0);
+  assert.ok(parseFloat(control.label.style.width) <= exposedWidth);
   assert.equal(control.label.style.left, '0px');
   control.input.checked = true;
   control.input.dispatchEvent(new Event('change'));
@@ -555,7 +558,7 @@ test('a visible sliver keeps its checkbox until the image is fully covered', (t)
   assert.equal(changes.length, 1);
 });
 
-test('captured SVG images and visible video posters get controls but audio posters do not', (t) => {
+test('SVG URLs are captured without controls while raster SVG references and visible posters get controls', (t) => {
   const { document, selector, flush } = setup(t);
   const capture = new ImageCapture();
   selector.getTargets = (element, posterVisible) => capture.getPageImageTargets(element, posterVisible);
@@ -567,15 +570,95 @@ test('captured SVG images and visible video posters get controls but audio poste
   video.bounds = { left: 150, top: 0, right: 250, bottom: 100 };
   const audio = document.createElement('audio');
   audio.setAttribute('poster', '/audio.jpg');
-  document.body.append(svgImage, video, audio);
-  document.elementsFromPoint = (x) => [x < 100 ? svgImage : video];
+  const svg = document.createElement('img');
+  svg.src = '/drawing.svg#views';
+  svg.bounds = { left: 280, top: 0, right: 380, bottom: 100 };
+  document.body.append(svgImage, video, audio, svg);
+  document.elementsFromPoint = (x) => [x < 100 ? svgImage : x < 260 ? video : svg];
   selector.start();
   flush();
 
-  assert.equal(capture.getAllImages().length, 3);
+  assert.equal(capture.getAllImages().length, 4);
   assert.deepEqual([...selector.controls.keys()], [svgImage, video]);
   video.currentTime = 2;
   selector.rescan();
   flush();
   assert.deepEqual([...selector.controls.keys()], [svgImage]);
+});
+
+test('capture keeps all responsive URLs and gives intrinsic dimensions only to the displayed URL', (t) => {
+  const { document, appendImage } = setup(t);
+  const capture = new ImageCapture();
+  document.baseURI = 'https://example.test/sub/';
+  const thumbnail = 'https://i0.hdslb.com/bfs/archive/cover.jpg@100w.webp?token=keep#view';
+  const highQuality = 'https://i0.hdslb.com/bfs/archive/cover.jpg@3840w.webp?token=keep#view';
+  const gif = 'data:image/gif;base64,R0lGODlhAQABAAAAACw=';
+  const image = appendImage(0, 'default');
+  image.currentSrc = thumbnail;
+  image.srcset = thumbnail + ' 100w, ' + gif + ' 200w, later.jpg 800w';
+  image.setAttribute('data-srcset', 'small.png 1x, large.png 2x');
+  image.naturalWidth = 100;
+  image.naturalHeight = 80;
+
+  const images = new Map(capture.getAllImages().map((item) => [item.src, item]));
+  assert.deepEqual([...images.keys()].sort(), [
+    thumbnail, highQuality, gif, 'https://example.test/sub/default', 'https://example.test/sub/later.jpg',
+    'https://example.test/sub/small.png', 'https://example.test/sub/large.png',
+  ].sort());
+  assert.equal(images.get(thumbnail).width, 100);
+  assert.equal(images.get(highQuality).width, 0);
+  assert.equal(images.get(gif).width, 0);
+  assert.equal(capture.getPageImageTargets(image).get('image').src, highQuality);
+});
+
+test('deep scans include open shadows, readable frames, generated images and canvas snapshots', (t) => {
+  const { document, window, appendImage } = setup(t);
+  const capture = new ImageCapture();
+  const host = document.createElement('div');
+  const shadow = host.attachShadow();
+  const shadowImage = appendImage(0, '/shadow.png');
+  shadow.append(shadowImage);
+  const frame = document.createElement('iframe');
+  const framed = appendImage(0, '/frame.png');
+  framed.remove();
+  frame.contentDocument = { querySelectorAll: () => [framed] };
+  const canvas = document.createElement('canvas');
+  canvas.width = 10;
+  canvas.height = 8;
+  let snapshotCount = 0;
+  canvas.toDataURL = () => 'data:image/png;base64,' + ++snapshotCount;
+  const getStyle = window.getComputedStyle;
+  window.getComputedStyle = (element, pseudo) => host === element && pseudo === '::before'
+    ? { content: 'url("/generated.png")' }
+    : getStyle(element, pseudo);
+  document.body.append(host, frame, canvas);
+
+  assert.deepEqual(capture.getAllImages(), []);
+  capture.setDeep(true);
+  const result = capture.getAllImages();
+  assert.deepEqual(result.map(({ src }) => src).sort(), [
+    'data:image/png;base64,1', 'https://example.test/frame.png',
+    'https://example.test/generated.png', 'https://example.test/shadow.png',
+  ]);
+  assert.equal(result.find(({ type }) => type === 'canvas').width, 10);
+  capture.getAllImages();
+  assert.equal(snapshotCount, 1);
+  capture.getAllImages({ refreshCanvases: true });
+  assert.equal(snapshotCount, 2);
+});
+
+test('size changes apply immediately and remain capped by a tiny image', (t) => {
+  const { selector, appendImage, flush } = setup(t);
+  const full = appendImage();
+  const tiny = appendImage(120);
+  tiny.bounds = { left: 120, top: 0, right: 123, bottom: 2 };
+  selector.start();
+  flush();
+  assert.equal(getControl(selector, full).label.style.width, '18px');
+  assert.equal(getControl(selector, tiny).label.style.width, '2px');
+
+  selector.setCheckboxSize(48);
+  flush();
+  assert.equal(getControl(selector, full).label.style.width, '48px');
+  assert.equal(getControl(selector, tiny).label.style.width, '2px');
 });
