@@ -10,6 +10,7 @@ function setup(t) {
   const coarsePointer = new EventTarget();
   const frames = new Map();
   const intervals = new Map();
+  const timeouts = new Map();
   let nextFrame = 0;
   let nextInterval = 0;
 
@@ -59,9 +60,12 @@ function setup(t) {
 
     matches(selector) {
       return selector.split(', ').some((part) => {
+        if (part === '*') return true;
+        if (part.startsWith('#')) return this.id === part.slice(1);
         if (part === 'a[href]') return this.localName === 'a' && this.attributes.has('href');
         if (part === '[role="img"]') return this.getAttribute('role') === 'img';
         if (part === '[style*="background" i]') return /background/i.test(this.getAttribute('style') ?? '');
+        if (part.startsWith('[') && part.endsWith(']')) return this.attributes.has(part.slice(1, -1));
         return this.localName === part;
       });
     }
@@ -97,6 +101,10 @@ function setup(t) {
       this.writes++;
     }
 
+    removeAttribute(name) {
+      this.attributes.delete(name);
+    }
+
     checkVisibility() {
       return !this.hidden;
     }
@@ -127,10 +135,11 @@ function setup(t) {
   document.body = document.createElement('body');
   document.documentElement.append(document.body);
   document.querySelectorAll = (tag) => {
-    if (tag.startsWith('dialog:modal, ')) return document.modals ?? [];
+    if (tag === 'dialog:modal') return document.modals ?? [];
     return document.documentElement.querySelectorAll(tag);
   };
   document.querySelector = (selector) => document.querySelectorAll(selector)[0] ?? null;
+  document.getElementById = (id) => document.querySelector(`#${id}`);
   document.elementsFromPoint = (x, y) => document.querySelectorAll('img').filter(({ bounds }) => (
     x >= bounds.left && x < bounds.right && y >= bounds.top && y < bounds.bottom
   ));
@@ -152,6 +161,11 @@ function setup(t) {
     return nextInterval;
   };
   window.clearInterval = (id) => intervals.delete(id);
+  window.setTimeout = (callback) => {
+    timeouts.set(++nextInterval, callback);
+    return nextInterval;
+  };
+  window.clearTimeout = (id) => timeouts.delete(id);
 
   const globals = {
     document, window, Element: FakeElement,
@@ -172,7 +186,7 @@ function setup(t) {
     isDownloaderUi: (element) => (
       element?.id === 'id-panel' || element?.parentElement?.id === 'id-panel'
     ),
-    getSource: (image) => image.src,
+    getTargets: (image) => new Map(image.localName === 'img' && image.src ? [['image', image.src]] : []),
     isSelected: (src) => selected.has(src),
     onSelectionChange: (src, checked) => {
       changes.push({ src, checked });
@@ -191,6 +205,9 @@ function setup(t) {
   }
 
   function flush() {
+    const pendingTimeouts = [...timeouts.values()];
+    timeouts.clear();
+    pendingTimeouts.forEach((callback) => callback());
     const pending = [...frames.values()];
     frames.clear();
     pending.forEach((callback) => callback());
@@ -204,7 +221,11 @@ function setup(t) {
   return { document, window, selector, frames, intervals, changes, selected, appendImage, flush, tick };
 }
 
-test('refresh coalesces events and the checkbox hides without moving to another corner', (t) => {
+function getControl(selector, image) {
+  return selector.controls.get(image)?.values().next().value;
+}
+
+test('refresh coalesces events and the checkbox moves when its corner is covered or clipped', (t) => {
   const { document, window, selector, frames, appendImage, flush } = setup(t);
   const image = appendImage();
   selector.start();
@@ -214,7 +235,7 @@ test('refresh coalesces events and the checkbox hides without moving to another 
   assert.equal(frames.size, 1);
   flush();
 
-  const control = selector.controls.get(image);
+  const control = getControl(selector, image);
   assert.equal(control.label.style.left, '76px');
   assert.equal(control.label.style.width, '18px');
   assert.equal(control.label.style.top, '6px');
@@ -222,27 +243,30 @@ test('refresh coalesces events and the checkbox hides without moving to another 
   document.elementsFromPoint = () => [selector.host, image];
   selector.scheduleRefresh();
   flush();
-  assert.equal(selector.controls.get(image), control);
+  assert.equal(getControl(selector, image), control);
   assert.equal(control.label.writes + control.input.writes, writes);
 
   const panel = document.createElement('div');
   panel.id = 'id-panel';
+  panel.style.backgroundColor = 'rgb(255, 255, 255)';
   document.elementsFromPoint = (x) => x >= 70 ? [panel, image] : [selector.host, image];
   selector.mutationObserver.notify([{ type: 'attributes', target: panel }]);
   flush();
-  assert.equal(selector.controls.size, 0);
+  assert.equal(getControl(selector, image), control);
+  assert.equal(control.label.style.left, '6px');
 
   document.elementsFromPoint = () => [image];
   image.bounds = { left: 0, top: -10, right: 100, bottom: 90 };
   window.dispatchEvent(new Event('scroll'));
   flush();
-  assert.equal(selector.controls.size, 0);
+  assert.equal(getControl(selector, image), control);
+  assert.equal(control.label.style.top, '6px');
 
   image.bounds = { left: 0, top: 0, right: 100, bottom: 100 };
   window.dispatchEvent(new Event('scroll'));
   flush();
-  assert.equal(selector.controls.get(image).label.style.left, '76px');
-  assert.equal(selector.controls.get(image).label.style.top, '6px');
+  assert.equal(control.label.style.left, '76px');
+  assert.equal(control.label.style.top, '6px');
 });
 
 test('image additions, moves, viewport exits and removals update the observed controls', (t) => {
@@ -256,6 +280,7 @@ test('image additions, moves, viewport exits and removals update the observed co
     { type: 'childList', target: document.body, addedNodes, removedNodes },
   ]);
   childListChange([wrapper], []);
+  flush();
   assert.ok(selector.intersectionObserver.targets.has(image));
   selector.intersectionObserver.notify([{ target: image, isIntersecting: true }]);
   flush();
@@ -274,6 +299,7 @@ test('image additions, moves, viewport exits and removals update the observed co
 
   image.remove();
   childListChange([], [image]);
+  flush();
   assert.ok(!selector.intersectionObserver.targets.has(image));
   selector.stop();
   assert.equal(frames.size, 0);
@@ -285,14 +311,14 @@ test('image additions, moves, viewport exits and removals update the observed co
 });
 
 test('selection syncs duplicate URLs and rejects a click after an image node changes source', (t) => {
-  const { selector, appendImage, changes, selected, flush } = setup(t);
+  const { window, selector, appendImage, changes, selected, flush } = setup(t);
   const image = appendImage();
   const duplicate = appendImage(150);
   selector.start();
   selector.intersectionObserver.notify([image, duplicate].map((target) => ({ target, isIntersecting: true })));
   flush();
-  const control = selector.controls.get(image);
-  const other = selector.controls.get(duplicate);
+  const control = getControl(selector, image);
+  const other = getControl(selector, duplicate);
   const click = (input) => {
     input.checked = !input.checked;
     input.dispatchEvent(new Event('change'));
@@ -302,11 +328,12 @@ test('selection syncs duplicate URLs and rejects a click after an image node cha
   assert.equal(other.input.checked, true);
   image.src = 'replacement.png';
   image.alt = 'Replacement';
+  window.dispatchEvent(new Event('scroll'));
   click(control.input);
   assert.deepEqual(changes, [{ src: 'image.png', checked: true }]);
   assert.equal(control.input.checked, true);
   flush();
-  assert.equal(selector.controls.get(image), control);
+  assert.equal(getControl(selector, image), control);
   assert.equal(control.input.checked, false);
   assert.equal(control.input.attributes.get('aria-label'), '选择图片：Replacement');
   assert.equal(other.input.checked, true);
@@ -336,31 +363,36 @@ test('a transparent hit target within the same card leaves the thumbnail selecta
   assert.equal(selector.controls.size, 0);
 });
 
-test('modal scope hides background controls even when the backdrop passes through pointer events', (t) => {
+test('the overlay follows a native modal and restores the covered image selection when it closes', (t) => {
   const { document, selector, appendImage, flush } = setup(t);
   const tile = appendImage();
   const displayed = appendImage(150);
-  const modal = document.createElement('div');
+  const modal = document.createElement('dialog');
   modal.append(displayed);
   document.body.append(modal);
   selector.start();
   selector.intersectionObserver.notify([tile, displayed].map((target) => ({ target, isIntersecting: true })));
   flush();
-  const { input } = selector.controls.get(tile);
+  const { input } = getControl(selector, tile);
   input.checked = true;
   input.dispatchEvent(new Event('change'));
 
   document.modals = [modal];
+  const pageHits = document.elementsFromPoint;
+  document.elementsFromPoint = (x, y) => x < 100 ? [modal] : pageHits(x, y);
   selector.scheduleRefresh();
   flush();
   assert.deepEqual([...selector.controls.keys()], [displayed]);
+  assert.equal(selector.host.parentElement, modal);
 
   modal.hidden = true;
   displayed.hidden = true;
+  document.elementsFromPoint = pageHits;
   selector.scheduleRefresh();
   flush();
   assert.deepEqual([...selector.controls.keys()], [tile]);
-  assert.ok(selector.controls.get(tile).input.checked);
+  assert.ok(getControl(selector, tile).input.checked);
+  assert.equal(selector.host.parentElement, document.documentElement);
 });
 
 test('the periodic scan finds additions, repairs missed viewport changes, and prunes removals', (t) => {
@@ -380,7 +412,7 @@ test('the periodic scan finds additions, repairs missed viewport changes, and pr
   assert.ok(!selector.intersectionObserver.targets.has(removed));
   assert.ok(selector.intersectionObserver.targets.has(added));
   assert.ok(selector.resizeObserver.targets.has(moved));
-  assert.equal(selector.controls.get(moved).label.style.top, '126px');
+  assert.equal(getControl(selector, moved).label.style.top, '126px');
 
   document.hidden = true;
   const hiddenAddition = appendImage(450);
@@ -400,7 +432,7 @@ test('the periodic scan finds additions, repairs missed viewport changes, and pr
 test('a lazy thumbnail gains a checkbox when its source list becomes available', (t) => {
   const { selector, appendImage, flush } = setup(t);
   const capture = new ImageCapture();
-  selector.getSource = (image) => capture.getImageElementSrc(image);
+  selector.getTargets = (element) => capture.getPageImageTargets(element);
   const image = appendImage(0, 'data:image/gif;base64,placeholder');
   selector.start();
   selector.intersectionObserver.notify([{ target: image, isIntersecting: true }]);
@@ -410,15 +442,15 @@ test('a lazy thumbnail gains a checkbox when its source list becomes available',
   image.setAttribute('data-srcset', '/thumb.jpg 320w, /full.jpg 1024w');
   selector.mutationObserver.notify([{ type: 'attributes', target: image }]);
   flush();
-  assert.equal(selector.controls.get(image)?.src, 'https://example.test/thumb.jpg');
+  assert.equal(getControl(selector, image)?.src, 'https://example.test/thumb.jpg');
 });
 
-test('background cards gain and update a checkbox when their computed image changes', (t) => {
+test('stylesheet backgrounds and separate layers are captured and gain separate controls', (t) => {
   const { document, selector, flush, tick, changes } = setup(t);
   const capture = new ImageCapture();
-  selector.getSource = (element) => capture.getBackgroundImageSrc(element);
+  selector.getTargets = (element) => capture.getPageImageTargets(element);
   const card = document.createElement('div');
-  card.setAttribute('role', 'img');
+  card.setAttribute('class', 'card');
   card.setAttribute('aria-label', 'Mountain');
   card.bounds = { left: 0, top: 240, right: 100, bottom: 340 };
   const caption = document.createElement('span');
@@ -429,17 +461,121 @@ test('background cards gain and update a checkbox when their computed image chan
   flush();
   assert.equal(selector.controls.size, 0);
 
-  card.style.backgroundImage = 'linear-gradient(transparent, black), url("/mountain.jpg")';
+  card.style.backgroundImage = 'linear-gradient(transparent, black), url("/mountain.jpg"), url("/cloud.jpg")';
   tick();
-  const control = selector.controls.get(card);
+  const control = getControl(selector, card);
   assert.equal(control.src, 'https://example.test/mountain.jpg');
   assert.equal(control.label.style.left, '76px');
   assert.equal(control.label.style.top, '246px');
+  const layers = [...selector.controls.get(card).values()];
+  assert.equal(layers[1].src, 'https://example.test/cloud.jpg');
+  assert.notEqual(layers[0].label.style.left, layers[1].label.style.left);
+  assert.deepEqual(capture.getAllImages().map(({ src }) => src), layers.map(({ src }) => src));
 
   card.style.backgroundImage = 'url("/valley.jpg")';
   tick();
-  assert.equal(selector.controls.get(card), control);
+  assert.equal(selector.controls.get(card).size, 1);
+  const updated = getControl(selector, card);
+  updated.input.checked = true;
+  updated.input.dispatchEvent(new Event('change'));
+  assert.deepEqual(changes, [{ src: 'https://example.test/valley.jpg', checked: true }]);
+});
+
+test('one checkbox selects the original while capture retains the preview resource', (t) => {
+  const { document, selector, appendImage, flush, changes } = setup(t);
+  const capture = new ImageCapture();
+  selector.getTargets = (element) => capture.getPageImageTargets(element);
+  const image = appendImage(0, '/preview.jpg');
+  image.currentSrc = image.src;
+  image.setAttribute('data-original', '/original.jpg');
+  const second = appendImage(120, '/other-preview.jpg');
+  const wrapper = document.createElement('div');
+  wrapper.setAttribute('data-original', '/original.jpg');
+  wrapper.append(second);
+  document.body.append(wrapper);
+  selector.start();
+  flush();
+
+  assert.deepEqual(capture.getAllImages().map(({ src }) => src), [
+    'https://example.test/preview.jpg', 'https://example.test/other-preview.jpg', 'https://example.test/original.jpg',
+  ]);
+  assert.equal(selector.controls.get(image).size, 1);
+  const control = getControl(selector, image);
   control.input.checked = true;
   control.input.dispatchEvent(new Event('change'));
-  assert.deepEqual(changes, [{ src: 'https://example.test/valley.jpg', checked: true }]);
+  assert.deepEqual(changes, [{ src: 'https://example.test/original.jpg', checked: true }]);
+  assert.ok(getControl(selector, second).input.checked);
+});
+
+test('a picture uses a larger captured candidate from the matching responsive source', (t) => {
+  const { document, selector, appendImage, flush } = setup(t);
+  const capture = new ImageCapture();
+  selector.getTargets = (element) => capture.getPageImageTargets(element);
+  const picture = document.createElement('picture');
+  const active = document.createElement('source');
+  active.srcset = '/wide.jpg 1200w, /current.jpg 300w';
+  const unrelated = document.createElement('source');
+  unrelated.srcset = '/different.jpg 1800w';
+  const image = appendImage(0, '/fallback.jpg');
+  image.currentSrc = '/current.jpg';
+  picture.append(unrelated, active, image);
+  document.body.append(picture);
+  selector.start();
+  flush();
+
+  assert.equal(selector.controls.size, 1);
+  assert.equal(getControl(selector, image).src, 'https://example.test/wide.jpg');
+  assert.ok(capture.getAllImages().some(({ src }) => src === getControl(selector, image).src));
+});
+
+test('a visible sliver keeps its checkbox until the image is fully covered', (t) => {
+  const { document, window, selector, appendImage, flush, changes } = setup(t);
+  const image = appendImage();
+  const panel = document.createElement('div');
+  panel.id = 'id-panel';
+  panel.style.backgroundColor = 'rgb(255, 255, 255)';
+  let exposedWidth = 4;
+  document.elementsFromPoint = (x) => x < exposedWidth ? [image] : [panel, image];
+  selector.start();
+  flush();
+
+  const control = getControl(selector, image);
+  assert.equal(control.label.style.width, '18px');
+  assert.equal(control.label.style.left, '0px');
+  control.input.checked = true;
+  control.input.dispatchEvent(new Event('change'));
+  exposedWidth = 0;
+  window.dispatchEvent(new Event('scroll'));
+  flush();
+  assert.equal(selector.controls.size, 0);
+  exposedWidth = 6;
+  window.dispatchEvent(new Event('scroll'));
+  flush();
+  assert.ok(getControl(selector, image).input.checked);
+  assert.equal(changes.length, 1);
+});
+
+test('captured SVG images and visible video posters get controls but audio posters do not', (t) => {
+  const { document, selector, flush } = setup(t);
+  const capture = new ImageCapture();
+  selector.getTargets = (element, posterVisible) => capture.getPageImageTargets(element, posterVisible);
+  const svgImage = document.createElement('image');
+  svgImage.href = { baseVal: '/drawing.png' };
+  svgImage.bounds = { left: 0, top: 0, right: 100, bottom: 100 };
+  const video = document.createElement('video');
+  video.setAttribute('poster', '/poster.jpg');
+  video.bounds = { left: 150, top: 0, right: 250, bottom: 100 };
+  const audio = document.createElement('audio');
+  audio.setAttribute('poster', '/audio.jpg');
+  document.body.append(svgImage, video, audio);
+  document.elementsFromPoint = (x) => [x < 100 ? svgImage : video];
+  selector.start();
+  flush();
+
+  assert.equal(capture.getAllImages().length, 3);
+  assert.deepEqual([...selector.controls.keys()], [svgImage, video]);
+  video.currentTime = 2;
+  selector.rescan();
+  flush();
+  assert.deepEqual([...selector.controls.keys()], [svgImage]);
 });

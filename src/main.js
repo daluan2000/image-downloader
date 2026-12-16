@@ -299,12 +299,7 @@ function normalizeGifQualityMode(mode) {
 
   const pageImageSelector = new PageImageSelector({
     isDownloaderUi: (element) => imageCapture.isDownloaderUiElement(element),
-    getSource: (element) => {
-      const src = element.localName === 'img'
-        ? imageCapture.getImageElementSrc(element)
-        : imageCapture.getBackgroundImageSrc(element);
-      return imageCapture.isValidImage(src) ? src : null;
-    },
+    getTargets: (element, posterVisible) => imageCapture.getPageImageTargets(element, posterVisible),
     isSelected: (src) => downloadSelection.has(getImageDedupKey(src)),
     onSelectionChange: (src, checked) => {
       const key = getImageDedupKey(src);
