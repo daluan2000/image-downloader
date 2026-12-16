@@ -42,7 +42,7 @@
 
 ### 2. 安装脚本
 
-下载 [Image Downloader 1.2.7](dist/gi5d-imageDownloader.user.js)。如果从源码构建，请使用 `dist/` 中本次生成的 `<前缀>-imageDownloader.user.js` 文件。
+下载 [Image Downloader 1.2.7](dist/mnlb-imageDownloader.user.js)。如果从源码构建，请使用 `dist/` 中本次生成的 `<前缀>-imageDownloader.user.js` 文件。
 
 可以使用以下任一方式安装：
 
@@ -127,7 +127,7 @@ npm run build
 
 `npm run dev` 会监听源码变化，并在本次监听期间更新同一个产物。原命令 `npm run build:image` 和 `npm run test:image` 仍可使用。
 
-构建产物输出到 `dist/<前缀>-imageDownloader.user.js`，内嵌样式和 GIF 编码库。构建默认生成四字符前缀，也可以手动指定。
+构建产物输出到 `dist/<前缀>-imageDownloader.user.js`，内嵌样式和 GIF 编码库。每次独立构建默认随机生成四字符前缀，并保留已有产物。也可以手动指定前缀。
 
 PowerShell
 

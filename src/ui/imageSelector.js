@@ -67,9 +67,6 @@ export class ImageSelector extends ResourceSelector {
 
             if (changed) onDimensionsResolved(img.src, width, height);
             Object.assign(img, { width, height });
-
-            const sizeEl = thumb.closest('.id-image-item')?.querySelector('.id-size');
-            if (sizeEl) sizeEl.textContent = `${width}×${height}`;
           }
         };
 
@@ -128,18 +125,11 @@ export class ImageSelector extends ResourceSelector {
     return this.getSelectedResources();
   }
 
-  updateDimensions(src, width, height) {
-    const index = this.resources.findIndex((image) => image?.src === src);
-    if (index < 0) return false;
-
-    const image = this.resources[index];
-    image.width = width;
-    image.height = height;
-
-    const sizeEl = this.grid
-      .querySelector(`[data-index="${index}"]`)
-      ?.querySelector('.id-size');
-    if (sizeEl) sizeEl.textContent = `${width}×${height}`;
-    return true;
+  refreshDimensions(changedKeys) {
+    this.resources.forEach((image, index) => {
+      if (!changedKeys.has(getImageDedupKey(image.src))) return;
+      const sizeEl = this.grid.children[index]?.querySelector('.id-size');
+      if (sizeEl) sizeEl.textContent = `${image.width}×${image.height}`;
+    });
   }
 }

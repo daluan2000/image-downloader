@@ -1,5 +1,6 @@
 import { createElement } from './dom.js';
 import { enableDraggable } from './draggable.js';
+import { createRateLimiter } from '../runtime/rateLimit.js';
 
 const DEFAULT_RIGHT_PX = 30;
 const DEFAULT_BOTTOM_PX = 30;
@@ -77,9 +78,10 @@ export function initFloatingButton(options) {
     updateButtonRatio(button);
   });
 
-  window.addEventListener('resize', () => {
+  const resizePosition = createRateLimiter(() => {
     applyRatioPosition(button);
-  });
+  }, { wait: 80, maxWait: 300 });
+  window.addEventListener('resize', () => resizePosition(), { passive: true });
 
   return button;
 }

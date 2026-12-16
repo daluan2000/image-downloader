@@ -205,8 +205,8 @@ function getBackgroundBounds(target, bounds, style, scale, getDimensions) {
   });
 }
 
-export function getTargetBounds(element, target, getDimensions) {
-  let bounds = element.getBoundingClientRect();
+export function getTargetBounds(element, target, getDimensions, elementBounds) {
+  let bounds = elementBounds;
   if (!bounds) return null;
   const view = getElementWindow(element);
   const style = view.getComputedStyle(element, target.pseudo || null);

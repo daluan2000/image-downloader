@@ -216,7 +216,7 @@ function setup(t) {
   }
 
   function tick() {
-    for (const callback of intervals.values()) callback();
+    for (const callback of [...intervals.values()]) callback();
     flush();
   }
 
@@ -310,6 +310,105 @@ test('image additions, moves, viewport exits and removals update the observed co
   assert.equal(selector.host, null);
   window.dispatchEvent(new Event('scroll'));
   assert.equal(frames.size, 0);
+});
+
+test('repeated feed mutations only reread changed targets and added subtrees', (t) => {
+  const { document, selector, appendImage, flush, tick } = setup(t);
+  const existing = appendImage();
+  const other = appendImage(200);
+  const video = document.createElement('video');
+  document.body.append(video);
+  let fullScans = 0;
+  const getRoots = selector.getRoots;
+  selector.getRoots = () => {
+    fullScans++;
+    return getRoots();
+  };
+  const reads = [];
+  const getTargets = selector.getTargets;
+  selector.getTargets = (element) => {
+    reads.push(element);
+    return getTargets(element);
+  };
+  selector.start();
+  flush();
+  reads.length = 0;
+
+  for (let index = 0; index < 20; index++) {
+    selector.mutationObserver.notify([{ type: 'attributes', attributeName: 'style', target: video }]);
+  }
+  const added = appendImage(400, 'new.png');
+  selector.mutationObserver.notify([
+    { type: 'childList', target: document.body, addedNodes: [added], removedNodes: [] },
+    { type: 'attributes', attributeName: 'src', target: existing },
+  ]);
+  existing.src = 'replacement.png';
+  flush();
+
+  assert.equal(fullScans, 1);
+  assert.equal(reads.filter((element) => element === video).length, 1);
+  assert.ok(!reads.includes(other));
+  assert.equal(getControl(selector, existing).src, 'replacement.png');
+  assert.equal(getControl(selector, added).src, 'new.png');
+  tick();
+  assert.equal(fullScans, 2);
+
+  reads.length = 0;
+  selector.mutationObserver.notify([{ type: 'attributes', target: video }]);
+  selector.scheduleRefresh();
+  selector.stop();
+  flush();
+  assert.deepEqual(reads, []);
+});
+
+test('a large discovery scan yields after a bounded batch and stops promptly', (t) => {
+  const { document, selector, flush } = setup(t);
+  t.mock.method(performance, 'now', () => 0);
+  for (let index = 0; index < 400; index++) document.body.append(document.createElement('div'));
+  const readTargets = selector.getTargets;
+  let reads = 0;
+  selector.getTargets = (element) => {
+    reads++;
+    return readTargets(element);
+  };
+
+  selector.start();
+  assert.ok(reads > 0 && reads <= 120);
+  const initialReads = reads;
+  flush();
+  assert.ok(reads > initialReads && reads < 400);
+  selector.stop();
+  const stoppedReads = reads;
+  flush();
+  assert.equal(reads, stoppedReads);
+});
+
+test('resolved formats update only the elements that are waiting for them', (t) => {
+  const { selector, appendImage, flush } = setup(t);
+  const pending = appendImage(0, 'pending');
+  const other = appendImage(200, 'other.png');
+  let resolved = false;
+  const reads = [];
+  const getTargets = selector.getTargets;
+  selector.getTargets = (element, posterVisible, onPendingFormat) => {
+    reads.push(element);
+    if (element === pending && !resolved) {
+      onPendingFormat(pending.src);
+      return new Map();
+    }
+    return getTargets(element, posterVisible);
+  };
+  selector.start();
+  flush();
+  assert.equal(getControl(selector, pending), undefined);
+  assert.equal(getControl(selector, other).src, 'other.png');
+  reads.length = 0;
+
+  resolved = true;
+  selector.scheduleFormatUpdate('pending');
+  flush();
+  assert.deepEqual(reads, [pending]);
+  assert.equal(getControl(selector, pending).src, 'pending');
 });
 
 test('selection syncs duplicate URLs and rejects a click after an image node changes source', (t) => {
@@ -556,6 +655,41 @@ test('a visible sliver shrinks the checkbox until the image is fully covered', (
   flush();
   assert.ok(getControl(selector, image).input.checked);
   assert.equal(changes.length, 1);
+});
+
+test('opaque coverage has a bounded hit-test cost per image', (t) => {
+  const { document, selector, appendImage, flush } = setup(t);
+  const cover = document.createElement('div');
+  cover.style.backgroundColor = 'rgb(0, 0, 0)';
+  document.body.append(cover);
+  let topHits = 0;
+  let stackHits = 0;
+  document.elementFromPoint = () => { topHits++; return cover; };
+  document.elementsFromPoint = () => { stackHits++; return [cover]; };
+  for (let index = 0; index < 6; index++) appendImage(index * 110);
+
+  selector.start();
+  flush();
+  assert.equal(selector.controls.size, 0);
+  assert.ok(topHits > 0 && topHits <= 6 * 29);
+  assert.equal(stackHits, 0);
+});
+
+test('placement resumes across frames when its time budget is exhausted', (t) => {
+  const { selector, appendImage, flush, frames } = setup(t);
+  for (let index = 0; index < 7; index++) appendImage(index * 110);
+  selector.start();
+  flush();
+  let time = 0;
+  t.mock.method(performance, 'now', () => { time += 2; return time; });
+
+  selector.queueRefresh();
+  flush();
+  assert.ok(selector.placementWork);
+  assert.equal(frames.size, 1);
+  for (let frame = 0; frame < 6 && frames.size; frame++) flush();
+  assert.equal(selector.placementWork, null);
+  assert.equal(selector.controls.size, 7);
 });
 
 test('SVG URLs are captured without controls while raster SVG references and visible posters get controls', (t) => {

@@ -15,22 +15,24 @@ export function getComposedParent(element) {
     || getFrameElement(element.ownerDocument);
 }
 
+export function getNestedImageRoot(element) {
+  if (element.shadowRoot) return element.shadowRoot;
+  if (element.localName !== 'iframe' && element.localName !== 'frame') return null;
+  try {
+    return element.contentDocument;
+  } catch {
+    return null;
+  }
+}
+
 export function* walkImageRoots(root, deep, isDownloaderUi) {
   yield root;
   if (!deep) return;
 
   for (const element of root.querySelectorAll('*')) {
     if (isDownloaderUi(element)) continue;
-    if (element.shadowRoot) yield* walkImageRoots(element.shadowRoot, deep, isDownloaderUi);
-    if (element.localName === 'iframe' || element.localName === 'frame') {
-      let childDocument;
-      try {
-        childDocument = element.contentDocument;
-      } catch {
-        continue;
-      }
-      if (childDocument) yield* walkImageRoots(childDocument, deep, isDownloaderUi);
-    }
+    const nested = getNestedImageRoot(element);
+    if (nested) yield* walkImageRoots(nested, deep, isDownloaderUi);
   }
 }
 

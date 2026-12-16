@@ -99,8 +99,10 @@ export class ImageCapture {
     if (isImageElement(element)) {
       const displayed = this.getImageElementSrc(element);
       add(displayed, 'img', { slot: 'image', displayed: true });
-      add(element.src || element.getAttribute('src'), 'img');
-      addSrcset(getSrcset(element), 'source');
+      if (capture) {
+        add(element.src || element.getAttribute('src'), 'img');
+        addSrcset(getSrcset(element), 'source');
+      }
       const linked = this.getLinkedOriginal(element);
       if (linked) add(linked.src, 'linked-image', { mime: linked.mime });
     } else if (localName === 'image') {
@@ -111,19 +113,20 @@ export class ImageCapture {
         const attribute = localName === 'object' ? 'data' : 'src';
         add(element.getAttribute(attribute), 'embedded-image', { slot: 'image', displayed: true, mime });
       }
-    } else if (localName === 'source' && element.parentElement?.localName === 'picture') {
+    } else if (capture && localName === 'source' && element.parentElement?.localName === 'picture') {
       addSrcset(getSrcset(element), 'source', element.type || element.getAttribute('type'));
-    } else if (localName === 'video' || localName === 'audio') {
+    } else if (localName === 'video' || (capture && localName === 'audio')) {
       add(element.getAttribute('poster'), 'media-poster', { slot: 'image', displayed: true });
-    } else if (localName === 'link' && element.matches('link[rel*="icon"], link[rel*="image"], link[as="image"]')) {
+    } else if (capture && localName === 'link' && element.matches('link[rel*="icon"], link[rel*="image"], link[as="image"]')) {
       add(element.href, 'icon');
       addSrcset(parseSrcset(element.getAttribute('imagesrcset')), 'source');
     }
 
     const view = getElementWindow(element);
     const addCss = (style, property, type, pseudo = '') => {
-      if (!style[property] || style[property] === 'none' || style.display === 'none') return;
-      splitCssLayers(style[property]).forEach((layer, index) => {
+      const value = style[property];
+      if (!value || value === 'none' || style.display === 'none') return;
+      splitCssLayers(value).forEach((layer, index) => {
         const images = parseCssImages(layer);
         const active = images.filter(({ mime }) => isSupportedCssMime(mime))
           .sort((a, b) => a.density - b.density);
@@ -162,6 +165,8 @@ export class ImageCapture {
       }
     }
 
+    if (!capture) return candidates;
+
     for (const attribute of LAZY_IMAGE_ATTRIBUTES) {
       if (attribute === 'data-srcset') {
         addSrcset(getLazySrcset(element), 'lazy', element.localName === 'source' ? element.type : undefined);
@@ -185,18 +190,18 @@ export class ImageCapture {
     return null;
   }
 
-  getPageImageTargets(element, posterVisible = true) {
+  getPageImageTargets(element, posterVisible = true, onPendingFormat) {
     const candidates = this.getImageCandidates(element);
     const targets = new Map();
     const probeSvg = Boolean(element.ownerDocument?.defaultView);
+    const isRaster = (src, mime) => this.formats.canSelect(src, mime, probeSvg, onPendingFormat);
     for (const visual of candidates) {
       const { slot, src, type, mime } = visual;
       if (!visual.displayed || !visibleImageTypes.has(type) || targets.has(slot)) continue;
       if (type === 'media-poster' && (element.localName !== 'video' || !posterVisible)) continue;
       if (type === 'img' && element.complete && element.naturalWidth === 0) continue;
-      if (!this.formats.canSelect(src, mime, probeSvg)) continue;
+      if (!isRaster(src, mime)) continue;
 
-      const isRaster = (url, mimeType) => this.formats.canSelect(url, mimeType, probeSvg);
       const sameSlot = candidates.filter((candidate) => candidate.slot === slot);
       const onlyBackground = type === 'background' && !visual.pseudo
         && !candidates.some((candidate) => candidate.slot && candidate.slot !== slot);

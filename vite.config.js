@@ -1,5 +1,6 @@
 import { defineConfig } from 'vite';
-import { readFileSync } from 'node:fs';
+import { randomInt } from 'node:crypto';
+import { existsSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 const entry = fileURLToPath(new URL('./src/main.js', import.meta.url));
@@ -13,8 +14,11 @@ function getBuildPrefix() {
     return configuredPrefix;
   }
 
-  // 使用当前毫秒时间的 Base36 末 4 位，保持自动前缀简短。
-  return Date.now().toString(36).slice(-4).padStart(4, '0');
+  let prefix;
+  do {
+    prefix = randomInt(36 ** 4).toString(36).padStart(4, '0');
+  } while (existsSync(new URL(`./dist/${prefix}-imageDownloader.user.js`, import.meta.url)));
+  return prefix;
 }
 
 function readableRawCss() {

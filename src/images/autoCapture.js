@@ -1,3 +1,5 @@
+import { createRateLimiter } from '../runtime/rateLimit.js';
+
 const DOWNLOADER_UI_SELECTOR = '#id-panel, #id-floating-btn, #id-page-image-overlay';
 
 function isDownloaderUiNode(node) {
@@ -9,19 +11,22 @@ export class AutoCaptureController {
   constructor(options) {
     this.onScan = options.onScan;
     this.onError = options.onError || (() => {});
-    this.minScanInterval = options.minScanInterval || 200;
     this.fallbackInterval = options.fallbackInterval || 1000;
     this.active = false;
     this.scanning = false;
-    this.scanRequested = false;
-    this.lastScanAt = 0;
-    this.scanTimer = null;
+    this.pendingScan = null;
+    this.generation = 0;
     this.fallbackTimer = null;
     this.observer = null;
+    this.scheduleScan = createRateLimiter(() => this.runScan(), {
+      wait: options.minScanInterval || 250,
+      maxWait: options.maxScanWait || 1000,
+    });
 
     this.handleScroll = () => this.requestScan();
     this.handleVisibilityChange = () => {
-      if (!document.hidden) this.requestScan({ immediate: true });
+      if (document.hidden) this.scheduleScan.cancel();
+      else this.requestScan({ immediate: true });
     };
     this.handlePageHide = () => this.stop();
   }
@@ -63,53 +68,46 @@ export class AutoCaptureController {
   stop() {
     if (!this.active) return false;
     this.active = false;
+    this.generation++;
     window.removeEventListener('scroll', this.handleScroll, true);
     document.removeEventListener('visibilitychange', this.handleVisibilityChange);
     window.removeEventListener('pagehide', this.handlePageHide);
     this.observer?.disconnect();
     this.observer = null;
 
-    if (this.scanTimer !== null) {
-      window.clearTimeout(this.scanTimer);
-      this.scanTimer = null;
-    }
+    this.scheduleScan.cancel();
     if (this.fallbackTimer !== null) {
       window.clearInterval(this.fallbackTimer);
       this.fallbackTimer = null;
     }
-    this.scanRequested = false;
+    this.pendingScan = null;
     return true;
   }
 
   requestScan({ immediate = false } = {}) {
     if (!this.active || document.hidden) return;
     if (this.scanning) {
-      this.scanRequested = true;
+      this.pendingScan = { immediate: immediate || Boolean(this.pendingScan?.immediate) };
       return;
     }
-    if (this.scanTimer !== null) return;
-
-    const elapsed = Date.now() - this.lastScanAt;
-    const delay = immediate ? 0 : Math.max(0, this.minScanInterval - elapsed);
-    this.scanTimer = window.setTimeout(() => {
-      this.scanTimer = null;
-      this.runScan();
-    }, delay);
+    this.scheduleScan();
+    if (immediate) this.scheduleScan.flush();
   }
 
   async runScan() {
     if (!this.active || document.hidden || this.scanning) return;
     this.scanning = true;
-    this.scanRequested = false;
+    const generation = this.generation;
 
     try {
       await this.onScan();
     } catch (error) {
-      this.onError(error);
+      if (generation === this.generation) this.onError(error);
     } finally {
-      this.lastScanAt = Date.now();
       this.scanning = false;
-      if (this.scanRequested) this.requestScan();
+      const pending = this.pendingScan;
+      this.pendingScan = null;
+      if (pending) this.requestScan(pending);
     }
   }
 }

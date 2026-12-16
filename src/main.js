@@ -2,6 +2,7 @@ import { addStyle } from './ui/dom.js';
 import { config } from './runtime/config.js';
 import { logger } from './runtime/logger.js';
 import { getItem, setItem } from './runtime/storage.js';
+import { createRateLimiter } from './runtime/rateLimit.js';
 
 function isTopWindow() {
   try {
@@ -41,6 +42,7 @@ import { ImageCapture } from './images/imageCapture.js';
 import { ImageSelector } from './ui/imageSelector.js';
 import { DEFAULT_CHECKBOX_SIZE, normalizeCheckboxSize, PageImageSelector } from './ui/pageImageSelector.js';
 import { getImageDedupKey } from './images/imageUrl.js';
+import { getNestedImageRoot } from './images/imageSources.js';
 import { BatchDownloader } from './images/batchDownloader.js';
 import { createPanel } from './ui/panel.js';
 import { getActiveEnhancerName, getEnhancerDisplayName } from './images/imageEnhancers.js';
@@ -92,8 +94,8 @@ function normalizeGifQualityMode(mode) {
   const downloadHistory = [];
   let useHighQualityGif = true;
   let sizeFilter = { ...DEFAULT_SIZE_FILTER };
-  let shortcutEnabled = true;
-  let isDownloading = false;
+  let activeDownloads = 0;
+  let latestDownloadId = 0;
   const imageCapture = new ImageCapture();
   const imageCollection = new ImageCollection();
 
@@ -152,9 +154,6 @@ function normalizeGifQualityMode(mode) {
       if (e.ctrlKey && e.shiftKey && key === SHORTCUT_KEY) {
         e.preventDefault();
 
-        if (!shortcutEnabled) return;
-        shortcutEnabled = false;
-
         // 确保面板显示
         const panel = document.getElementById('id-panel');
         if (!panel || panel.style.display === 'none' || panel.style.display === '') {
@@ -162,11 +161,6 @@ function normalizeGifQualityMode(mode) {
         }
 
         onCapture();
-
-        // 防止连续触发
-        setTimeout(() => {
-          shortcutEnabled = true;
-        }, 500);
       }
     });
   }
@@ -233,8 +227,9 @@ function normalizeGifQualityMode(mode) {
     minHeight: minHeightInput,
     maxHeight: maxHeightInput,
   };
-  let filterInputTimer = null;
-  let filterRenderTimer = null;
+  const scheduleSizeFilter = createRateLimiter(applySizeFilterFromControls, { wait: 250, maxWait: 1000 });
+  const pendingDimensions = new Set();
+  const scheduleDimensionRender = createRateLimiter(renderDimensionUpdates, { wait: 250, maxWait: 1000 });
 
   await loadDownloadHistory(downloadedCountText);
 
@@ -301,8 +296,10 @@ function normalizeGifQualityMode(mode) {
 
   const pageImageSelector = new PageImageSelector({
     isDownloaderUi: (element) => imageCapture.isDownloaderUiElement(element),
-    getRoots: () => imageCapture.getRoots(),
-    getTargets: (element, posterVisible) => imageCapture.getPageImageTargets(element, posterVisible),
+    getNestedRoot: (element) => imageCapture.deep ? getNestedImageRoot(element) : null,
+    getTargets: (element, posterVisible, onPendingFormat) => (
+      imageCapture.getPageImageTargets(element, posterVisible, onPendingFormat)
+    ),
     getDimensions: (src) => {
       const image = imageCollection.get(src);
       if (isKnownImageSize(image)) return image;
@@ -327,7 +324,7 @@ function normalizeGifQualityMode(mode) {
       renderFilteredImages();
     },
   });
-  imageCapture.onImageFormatChanged = pageImageSelector.scheduleRescan;
+  imageCapture.onImageFormatChanged = pageImageSelector.scheduleFormatUpdate;
 
   function syncPageSelectionMode() {
     if (pageSelectionToggle.checked) {
@@ -343,11 +340,11 @@ function normalizeGifQualityMode(mode) {
     pageImageSelector.rescan();
   }
 
-  function syncPageCheckboxSize(value) {
+  function syncPageCheckboxSize(value, { immediate = true } = {}) {
     const size = normalizeCheckboxSize(value);
     pageCheckboxSizeInput.value = String(size);
     pageCheckboxSizeValue.textContent = size + ' px';
-    pageImageSelector.setCheckboxSize(size);
+    pageImageSelector.setCheckboxSize(size, { immediate });
     return size;
   }
 
@@ -372,7 +369,9 @@ function normalizeGifQualityMode(mode) {
       statusText.textContent = '保存深度捕捉设置失败';
     }
   });
-  pageCheckboxSizeInput.addEventListener('input', () => syncPageCheckboxSize(pageCheckboxSizeInput.valueAsNumber));
+  pageCheckboxSizeInput.addEventListener('input', () => {
+    syncPageCheckboxSize(pageCheckboxSizeInput.valueAsNumber, { immediate: false });
+  });
   pageCheckboxSizeInput.addEventListener('change', async () => {
     const size = syncPageCheckboxSize(pageCheckboxSizeInput.valueAsNumber);
     try {
@@ -463,37 +462,39 @@ function normalizeGifQualityMode(mode) {
     const previous = imageSelector.resources;
     const sameImages = previous.length === visibleImages.length
       && visibleImages.every((image, i) => previous[i] === image);
-    if (!fromGrid || !sameImages) imageSelector.render(visibleImages, { selectedKeys: selectedImages, preserveScroll });
+    if (!fromGrid || !sameImages) {
+      scheduleDimensionRender.cancel();
+      pendingDimensions.clear();
+      imageSelector.render(visibleImages, { selectedKeys: selectedImages, preserveScroll });
+    }
     updateSizeFilterSummary(images, visibleImages.length);
     updateDownloadButton();
     dimensionResolver.enqueue(images);
   }
 
-  function scheduleFilteredRender() {
-    if (filterRenderTimer !== null) return;
-
-    filterRenderTimer = window.setTimeout(() => {
-      filterRenderTimer = null;
+  function renderDimensionUpdates() {
+    if (isSizeFilterActive(sizeFilter)) {
       renderFilteredImages();
-    }, 100);
+    } else {
+      imageSelector.refreshDimensions(pendingDimensions);
+      pendingDimensions.clear();
+      updateSizeFilterSummary();
+    }
   }
 
   function handleDimensionsResolved(src, width, height) {
     let updated = imageCollection.updateDimensions(src, width, height);
-    const retained = selectedImages.get(getImageDedupKey(src));
+    const key = getImageDedupKey(src);
+    const retained = selectedImages.get(key);
     if (retained && (retained.width !== width || retained.height !== height)) {
       Object.assign(retained, { width, height });
       updated = true;
     }
-    imageSelector?.updateDimensions(src, width, height);
     pageImageSelector.scheduleRefresh();
 
     if (!updated) return;
-    if (isSizeFilterActive(sizeFilter)) {
-      scheduleFilteredRender();
-    } else {
-      updateSizeFilterSummary();
-    }
+    pendingDimensions.add(key);
+    scheduleDimensionRender();
   }
 
   function applySizeFilterFromControls() {
@@ -511,10 +512,7 @@ function normalizeGifQualityMode(mode) {
   }
 
   function resetSizeFilter() {
-    if (filterInputTimer !== null) {
-      window.clearTimeout(filterInputTimer);
-      filterInputTimer = null;
-    }
+    scheduleSizeFilter.cancel();
 
     sizeFilter = { ...DEFAULT_SIZE_FILTER };
     syncSizeFilterControls();
@@ -552,10 +550,11 @@ function normalizeGifQualityMode(mode) {
   const autoCaptureSettings = config.imageDownloader?.autoCapture || {};
   const autoCaptureController = new AutoCaptureController({
     minScanInterval: autoCaptureSettings.minScanInterval,
+    maxScanWait: autoCaptureSettings.maxScanWait,
     fallbackInterval: autoCaptureSettings.fallbackInterval,
     onScan: () => {
       const result = scanAndUpdate({ source: 'auto' });
-      if (!isDownloading) {
+      if (activeDownloads === 0) {
         statusText.textContent = result.added > 0
           ? `自动捕获中：累计 ${imageCollection.size} 张，本轮新增 ${result.added} 张`
           : `自动捕获中：累计 ${imageCollection.size} 张`;
@@ -563,7 +562,7 @@ function normalizeGifQualityMode(mode) {
     },
     onError: (error) => {
       logger.error('自动捕获失败', error);
-      if (!isDownloading) statusText.textContent = '自动捕获扫描失败，将继续重试';
+      if (activeDownloads === 0) statusText.textContent = '自动捕获扫描失败，将继续重试';
     },
   });
 
@@ -576,29 +575,20 @@ function normalizeGifQualityMode(mode) {
       : `已捕获 ${imageCollection.size} 张图片`;
   }
 
-  // 设置快捷键（在捕获控制器初始化后）
-  setupShortcutKey(() => runManualCapture('shortcut'));
+  const scheduleManualCapture = createRateLimiter(runManualCapture, { wait: 500, maxWait: 1000, leading: true });
+  setupShortcutKey(() => scheduleManualCapture('shortcut'));
 
   // 捕获图片
   captureBtn.addEventListener('click', () => {
-    runManualCapture('button');
+    scheduleManualCapture('button');
   });
 
   Object.values(sizeInputs).forEach((input) => {
-    input.addEventListener('input', () => {
-      if (filterInputTimer !== null) window.clearTimeout(filterInputTimer);
-      filterInputTimer = window.setTimeout(() => {
-        filterInputTimer = null;
-        applySizeFilterFromControls();
-      }, 200);
-    });
+    input.addEventListener('input', () => scheduleSizeFilter());
   });
 
   includeUnknownToggle.addEventListener('change', () => {
-    if (filterInputTimer !== null) {
-      window.clearTimeout(filterInputTimer);
-      filterInputTimer = null;
-    }
+    scheduleSizeFilter.cancel();
     applySizeFilterFromControls();
   });
 
@@ -628,6 +618,7 @@ function normalizeGifQualityMode(mode) {
   });
 
   clearCapturedBtn.addEventListener('click', () => {
+    scheduleManualCapture.cancel();
     dimensionResolver.reset();
     imageCollection.clear();
     currentImages = [];
@@ -645,10 +636,7 @@ function normalizeGifQualityMode(mode) {
 
     downloadHistory.length = 0;
 
-    if (filterInputTimer !== null) {
-      window.clearTimeout(filterInputTimer);
-      filterInputTimer = null;
-    }
+    scheduleSizeFilter.cancel();
 
     try {
       await setItem(PAGE_SELECTION_ENABLED_KEY, false);
@@ -687,17 +675,20 @@ function normalizeGifQualityMode(mode) {
       count: imagesToDownload.length,
       prefix,
     });
-    isDownloading = true;
+    activeDownloads++;
+    const downloadId = ++latestDownloadId;
+    const showProgress = createRateLimiter((current, total) => {
+      if (downloadId === latestDownloadId) statusText.textContent = `下载中: ${current}/${total}`;
+    }, { wait: 250, maxWait: 1000, leading: true });
 
     const downloader = new BatchDownloader({
       prefix,
       animatedGifHighQuality: useHighQualityGif,
-      onProgress: (current, total) => {
-        statusText.textContent = `下载中: ${current}/${total}`;
-      },
+      onProgress: showProgress,
       onComplete: async (success, failed, successUrls = []) => {
-        isDownloading = false;
-        statusText.textContent = `完成: 成功 ${success}, 失败 ${failed}`;
+        showProgress.cancel();
+        activeDownloads--;
+        if (downloadId === latestDownloadId) statusText.textContent = `完成: 成功 ${success}, 失败 ${failed}`;
 
         if (successUrls.length > 0) {
           const now = new Date().toISOString();

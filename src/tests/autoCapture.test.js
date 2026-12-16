@@ -55,18 +55,20 @@ function installBrowserFakes() {
   return { timeoutCallbacks, intervalCallbacks, windowListeners, documentListeners };
 }
 
-test('auto capture start and stop are idempotent and clean up timers', () => {
+test('auto capture starts immediately and stop clears pending scans and observers', async () => {
   const fakes = installBrowserFakes();
-  const controller = new AutoCaptureController({ onScan: () => {} });
+  let scans = 0;
+  const controller = new AutoCaptureController({ onScan: () => { scans++; } });
 
   assert.equal(controller.start(), true);
   assert.equal(controller.start(), false);
   assert.equal(controller.active, true);
-  assert.equal(fakes.timeoutCallbacks.size, 1);
+  assert.equal(scans, 1);
+  assert.equal(fakes.timeoutCallbacks.size, 0);
   assert.equal(fakes.intervalCallbacks.size, 1);
   assert.equal(fakes.windowListeners.has('scroll'), true);
 
-  // 已有待执行扫描时，重复请求不会创建更多 timeout。
+  await Promise.resolve();
   controller.requestScan();
   controller.requestScan();
   assert.equal(fakes.timeoutCallbacks.size, 1);
@@ -78,4 +80,35 @@ test('auto capture start and stop are idempotent and clean up timers', () => {
   assert.equal(fakes.intervalCallbacks.size, 0);
   assert.equal(fakes.windowListeners.has('scroll'), false);
   assert.equal(fakes.documentListeners.has('visibilitychange'), false);
+});
+
+test('auto capture merges requests received during a scan and never runs scans concurrently', async () => {
+  const fakes = installBrowserFakes();
+  let scans = 0;
+  let finishScan;
+  const controller = new AutoCaptureController({
+    onScan: () => {
+      scans++;
+      return new Promise((resolve) => { finishScan = resolve; });
+    },
+  });
+
+  controller.start();
+  controller.requestScan();
+  controller.requestScan();
+  assert.equal(scans, 1);
+  assert.equal(fakes.timeoutCallbacks.size, 0);
+  finishScan();
+  await Promise.resolve();
+  assert.equal(fakes.timeoutCallbacks.size, 1);
+  const [scan] = fakes.timeoutCallbacks.values();
+  scan();
+  assert.equal(scans, 2);
+
+  controller.requestScan();
+  controller.stop();
+  finishScan();
+  await Promise.resolve();
+  assert.equal(scans, 2);
+  assert.equal(fakes.timeoutCallbacks.size, 0);
 });

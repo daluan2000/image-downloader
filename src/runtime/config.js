@@ -28,7 +28,8 @@ export const config = {
       deepCapture: 'imageDownloader_deep_capture',
     },
     autoCapture: {
-      minScanInterval: 200,
+      minScanInterval: 250,
+      maxScanWait: 1000,
       fallbackInterval: 1000,
     },
   },

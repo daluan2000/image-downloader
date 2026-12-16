@@ -70,7 +70,7 @@ export class BatchDownloader {
 
     const item = this.downloadQueue.shift();
     const current = this.successCount + this.failedCount + 1;
-    const total = this.successCount + this.failedCount + this.downloadQueue.length;
+    const total = current + this.downloadQueue.length;
 
     this.onProgress(current, total);
 

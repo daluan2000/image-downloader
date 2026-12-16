@@ -1,5 +1,6 @@
 import { LAZY_IMAGE_ATTRIBUTES } from '../images/imageCapture.js';
 import { getComposedParent, getElementWindow } from '../images/imageSources.js';
+import { createRateLimiter } from '../runtime/rateLimit.js';
 import {
   clipImageBounds, getHitContexts, getTargetBounds, hasArea, hitPointInFrame, intersectBounds, projectBounds,
 } from './pageImageGeometry.js';
@@ -16,7 +17,10 @@ export function normalizeCheckboxSize(value) {
 
 const CHECKBOX_INSET = 6;
 const RESCAN_INTERVAL = 1500;
-const RESCAN_DELAY = 120;
+const SCAN_SLICE_MS = 5;
+const SCAN_YIELD_MS = 32;
+const SCAN_SLICE_LIMIT = 120;
+const PLACEMENT_SLICE_MS = 6;
 const DOWNLOADER_CONTROL_IDS = new Set(['id-panel', 'id-floating-btn']);
 const CONTROL_EVENTS = [
   'pointerdown', 'pointerup', 'mousedown', 'mouseup', 'touchstart', 'touchend',
@@ -28,10 +32,13 @@ const PAGE_LAYOUT_EVENTS = [
 ];
 const SOURCE_EVENTS = ['load', 'error', 'loadeddata', 'play', 'seeked', 'emptied'];
 const OBSERVED_ATTRIBUTES = [
-  'src', 'srcset', 'sizes', 'media', 'type', 'href', 'xlink:href', 'poster', 'rel', ...LAZY_IMAGE_ATTRIBUTES,
+  'src', 'srcset', 'sizes', 'media', 'type', 'href', 'xlink:href', 'poster', 'rel', 'data', ...LAZY_IMAGE_ATTRIBUTES,
   'id', 'class', 'style', 'hidden', 'open', 'popover', 'inert', 'width', 'height', 'alt',
   'role', 'aria-label', 'title', 'aria-modal', 'aria-hidden', 'aria-expanded', 'data-state',
 ];
+const SOURCE_CONTAINERS = 'picture, a[href], [data-original], [data-src-hq]';
+const CONTAINER_IMAGES = 'img, input[type="image"]';
+const STYLESHEET_ELEMENTS = new Set(['style', 'link', 'base']);
 const CHECKBOX_STYLE = `
   label {
     position: absolute;
@@ -119,14 +126,36 @@ function fitsInBounds(left, top, size, bounds) {
   return left >= bounds.left && top >= bounds.top && left + size <= bounds.right && top + size <= bounds.bottom;
 }
 
-function isVisible(element) {
+function getViewport() {
+  const visualViewport = window.visualViewport;
+  const root = document.documentElement;
+  const left = visualViewport?.offsetLeft ?? 0;
+  const top = visualViewport?.offsetTop ?? 0;
+  return {
+    left, top,
+    right: left + (visualViewport?.width ?? root.clientWidth),
+    bottom: top + (visualViewport?.height ?? root.clientHeight),
+  };
+}
+
+function isInViewport(element, bounds, viewport) {
+  return Boolean(bounds && hasArea(intersectBounds(projectBounds(bounds, element.ownerDocument), viewport)));
+}
+
+function hasVisibleAncestors(element, cache) {
+  if (!element) return true;
+  if (cache.has(element)) return cache.get(element);
+  const { opacity, display } = getElementWindow(element).getComputedStyle(element);
+  const visible = opacity !== '0' && display !== 'none' && hasVisibleAncestors(getComposedParent(element), cache);
+  cache.set(element, visible);
+  return visible;
+}
+
+function isVisible(element, ancestorCache = new Map()) {
   if (element.checkVisibility?.({ checkOpacity: true, checkVisibilityCSS: true }) === false) return false;
-  for (let parent = getComposedParent(element); parent; parent = getComposedParent(parent)) {
-    const { opacity, display } = getElementWindow(parent).getComputedStyle(parent);
-    if (opacity === '0' || display === 'none') return false;
-  }
   const { display, visibility, opacity } = getElementWindow(element).getComputedStyle(element);
-  return display !== 'none' && visibility !== 'hidden' && visibility !== 'collapse' && opacity !== '0';
+  return display !== 'none' && visibility !== 'hidden' && visibility !== 'collapse' && opacity !== '0'
+    && hasVisibleAncestors(getComposedParent(element), ancestorCache);
 }
 
 function isTransparent(style) {
@@ -137,9 +166,8 @@ function isTransparent(style) {
     && style.borderStyle === 'none';
 }
 
-function createImageHitTest(image, host, pseudo) {
-  const transparentHits = new Map();
-  const canSeeThrough = (hit, allowTranslucent) => {
+function createImageHitTest(image, host, pseudo, transparentHits) {
+  const getTransparency = (hit) => {
     if (!transparentHits.has(hit)) {
       const view = getElementWindow(hit);
       const style = view.getComputedStyle(hit);
@@ -155,34 +183,46 @@ function createImageHitTest(image, host, pseudo) {
       const transparent = style.opacity === '0' || (transparentBox && !hasText);
       const translucent = transparentBox || (style.opacity && Number(style.opacity) < 1)
         || (Number(alpha) > 0 && Number(alpha) < 1 && style.backgroundImage === 'none' && noGeneratedContent());
-      transparentHits.set(hit, { transparent, translucent });
+      transparentHits.set(hit, transparent ? 2 : translucent ? 1 : 0);
     }
-    const { transparent, translucent } = transparentHits.get(hit);
-    return transparent || (allowTranslucent && translucent);
+    return transparentHits.get(hit);
   };
 
   const pointerEventsNone = getElementWindow(image).getComputedStyle(image, pseudo || null).pointerEvents === 'none';
   const hitsTarget = (hit) => hit === image || (pointerEventsNone && hit.contains(image));
   const contexts = [...getHitContexts(image), { boundary: image }];
-  return (x, y, allowTranslucent = false) => {
+  const getVisibility = (x, y) => {
     let root = document;
+    let visibility = 2;
     for (const { root: next, boundary, frame } of contexts) {
+      const matches = (hit) => hit === boundary || (!next && hitsTarget(hit));
       const top = root.elementFromPoint?.(x, y);
-      const hits = top === boundary ? [top] : root.elementsFromPoint?.(x, y) || [];
-      let matched = false;
-      for (const hit of hits) {
-        if (hit === host) continue;
-        if (hit === boundary || (!next && hitsTarget(hit))) {
-          matched = true;
-          break;
+      if (!top || !matches(top)) {
+        if (top && top !== host && !getTransparency(top)) return 0;
+        let matched = false;
+        for (const hit of root.elementsFromPoint?.(x, y) || []) {
+          if (hit === host) continue;
+          if (matches(hit)) {
+            matched = true;
+            break;
+          }
+          visibility = Math.min(visibility, getTransparency(hit));
+          if (!visibility) return 0;
         }
-        if (!canSeeThrough(hit, allowTranslucent)) return false;
+        if (!matched) return 0;
       }
-      if (!matched) return false;
       if (frame) ({ x, y } = hitPointInFrame(boundary, x, y));
       root = next;
     }
-    return true;
+    return visibility;
+  };
+
+  const samples = new Map();
+  return (x, y, allowTranslucent = false) => {
+    if (!samples.has(y)) samples.set(y, new Map());
+    const row = samples.get(y);
+    if (!row.has(x)) row.set(x, getVisibility(x, y));
+    return row.get(x) >= (allowTranslucent ? 1 : 2);
   };
 }
 
@@ -198,7 +238,7 @@ function clamp(value, min, max) {
 }
 
 function* sampleAxis(start, end) {
-  const steps = Math.max(1, Math.min(16, Math.ceil(Math.abs(end - start) / 8)));
+  const steps = Math.max(1, Math.min(4, Math.ceil(Math.abs(end - start) / 8)));
   for (let index = 0; index <= steps; index++) {
     yield start + (end - start) * index / steps;
   }
@@ -218,31 +258,30 @@ function getCheckboxPosition(bounds, viewport, maxSize, hitsImage, occupied) {
   for (const [x, y] of [[right, top], [left, top], [right, bottom], [left, bottom]]) {
     if (fits(x, y)) return { left: x, top: y, size };
   }
-  for (const y of sampleAxis(bounds.top, bounds.bottom - size)) {
-    for (const x of sampleAxis(bounds.right - size, bounds.left)) {
-      if (fits(x, y)) return { left: x, top: y, size };
-    }
-  }
-
-  // Find the largest box we can place around a visible point, including partially covered images.
+  // One bounded pass locates exposed areas before trying a smaller box.
   const marginX = Math.min(0.5, width / 2);
   const marginY = Math.min(0.5, height / 2);
   const visible = (x, y) => hitsImage(x, y, true);
-  let fallback = null;
+  let exposedPoint = null;
+  let unoccupiedPoint = null;
   for (const y of sampleAxis(bounds.top + marginY, bounds.bottom - marginY)) {
     for (const x of sampleAxis(bounds.right - marginX, bounds.left + marginX)) {
       if (!visible(x, y)) continue;
-      const position = findVisibleBox(x, y, bounds, size, visible);
-      if (!overlaps(position.left, position.top, position.size, occupied)) return position;
-      fallback ??= position;
+      const candidateLeft = clamp(x - size / 2, bounds.left, bounds.right - size);
+      const candidateTop = clamp(y - size / 2, bounds.top, bounds.bottom - size);
+      if (fits(candidateLeft, candidateTop)) return { left: candidateLeft, top: candidateTop, size };
+      exposedPoint ??= { x, y };
+      if (!overlaps(x, y, 0, occupied)) unoccupiedPoint ??= { x, y };
     }
   }
-  return fallback
-    ? getOverlayPosition(fallback.left + fallback.size / 2, fallback.top + fallback.size / 2, viewport, fallback.size, occupied)
-    : null;
+  const point = unoccupiedPoint ?? exposedPoint;
+  if (!point) return null;
+  const position = findVisibleBox(point.x, point.y, bounds, size, visible, unoccupiedPoint ? occupied : []);
+  if (!overlaps(position.left, position.top, position.size, occupied)) return position;
+  return getOverlayPosition(point.x, point.y, viewport, position.size, occupied);
 }
 
-function findVisibleBox(x, y, bounds, maxSize, hitsImage) {
+function findVisibleBox(x, y, bounds, maxSize, hitsImage, occupied) {
   const anchorBox = (size, anchorX, anchorY) => ({
     left: clamp(x - size * anchorX, bounds.left, bounds.right - size),
     top: clamp(y - size * anchorY, bounds.top, bounds.bottom - size),
@@ -255,7 +294,7 @@ function findVisibleBox(x, y, bounds, maxSize, hitsImage) {
   for (let step = 0; step < 9; step += 1) {
     const size = (low + high) / 2;
     const candidate = anchors.map(([ax, ay]) => anchorBox(size, ax, ay))
-      .find(({ left, top }) => canPlaceCheckbox(left, top, size, hitsImage));
+      .find(({ left, top }) => !overlaps(left, top, size, occupied) && canPlaceCheckbox(left, top, size, hitsImage));
     if (candidate) {
       best = candidate;
       low = size;
@@ -281,8 +320,10 @@ function getOverlayPosition(x, y, viewport, size, occupied) {
   }
   xs.sort((a, b) => Math.abs(a - left) - Math.abs(b - left));
   ys.sort((a, b) => Math.abs(a - top) - Math.abs(b - top));
-  for (const candidateTop of new Set(ys)) {
-    for (const candidateLeft of new Set(xs)) {
+  const candidateXs = [...new Set(xs)].slice(0, 8);
+  const candidateYs = [...new Set(ys)].slice(0, 8);
+  for (const candidateTop of candidateYs) {
+    for (const candidateLeft of candidateXs) {
       if (fitsInBounds(candidateLeft, candidateTop, size, viewport)
         && !overlaps(candidateLeft, candidateTop, size, occupied)) {
         return { left: candidateLeft, top: candidateTop, size };
@@ -293,9 +334,18 @@ function getOverlayPosition(x, y, viewport, size, occupied) {
 }
 
 export class PageImageSelector {
-  constructor({ isDownloaderUi, getRoots, getTargets, getDimensions = () => null, isSelected, onSelectionChange }) {
+  constructor({
+    isDownloaderUi,
+    getRoots = () => [document],
+    getNestedRoot = () => null,
+    getTargets,
+    getDimensions = () => null,
+    isSelected,
+    onSelectionChange,
+  }) {
     this.isDownloaderUi = isDownloaderUi;
     this.getRoots = getRoots;
+    this.getNestedRoot = getNestedRoot;
     this.getTargets = getTargets;
     this.getDimensions = getDimensions;
     this.isSelected = isSelected;
@@ -308,64 +358,266 @@ export class PageImageSelector {
     this.observedRoots = new Map();
     this.playedMedia = new WeakSet();
     this.checkboxSize = DEFAULT_CHECKBOX_SIZE;
+    this.pendingTargets = new Map();
+    this.pendingContainers = new Set();
+    this.formatElements = new Map();
+    this.needsFullScan = false;
+    this.needsPrune = false;
     this.host = null;
     this.frame = null;
+    this.placementWork = null;
+    this.refreshRequested = false;
     this.rescanTimer = null;
-    this.pendingRescan = null;
-    this.recheckVisibility = false;
+    this.scanTimer = null;
+    this.fullScan = null;
+    this.localScan = null;
 
-    this.scheduleRefresh = () => {
-      if (!this.host || document.hidden || this.frame !== null) return;
-      this.frame = window.requestAnimationFrame(() => {
-        this.frame = null;
-        if (!document.hidden) this.refresh();
-      });
+    this.queueRefresh = () => {
+      if (!this.host || document.hidden) return;
+      this.refreshRequested = true;
+      this.queuePlacementFrame();
     };
+    this.refreshLater = createRateLimiter(this.queueRefresh, { wait: 80, maxWait: 300 });
+    this.scheduleRefresh = () => {
+      if (this.host && !document.hidden) this.refreshLater();
+    };
+    this.updateLater = createRateLimiter(() => this.updatePendingTargets(), { wait: 250, maxWait: 1000 });
 
     this.rescan = () => {
       if (!this.host || document.hidden) return;
-      window.clearTimeout(this.pendingRescan);
-      this.pendingRescan = null;
-      const targets = new Map();
-      this.positionedImages.clear();
-      const roots = [...this.getRoots()];
-      this.observeRoots(roots);
-      for (const root of roots) {
-        for (const element of root.querySelectorAll('*')) {
-          if (this.isDownloaderUi(element)) continue;
-          const images = this.readTargets(element);
-          if (!images.size) continue;
-          targets.set(element, images);
-          if ([...images.values()].some(({ pseudo }) => pseudo)) this.positionedImages.add(element);
-        }
-      }
-      this.targets = targets;
-      for (const image of this.observedImages) {
-        if (!targets.has(image)) this.unobserveImage(image);
-      }
-      for (const image of targets.keys()) this.observeImage(image);
-      this.recheckVisibility = true;
-      this.scheduleRefresh();
+      this.placementWork = null;
+      this.clearPendingTargets();
+      this.formatElements.clear();
+      this.stopScanning();
+      const roots = new Set(this.getRoots());
+      if (!this.observedRoots.size) this.observeRoots([...roots]);
+      this.fullScan = this.scanRoots(roots);
+      this.scanSlice();
     };
 
     this.scheduleRescan = () => {
-      if (!this.host || document.hidden || this.pendingRescan !== null) return;
-      this.pendingRescan = window.setTimeout(() => {
-        this.pendingRescan = null;
-        this.rescan();
-      }, RESCAN_DELAY);
+      if (!this.host || document.hidden) return;
+      this.needsFullScan = true;
+      this.updateLater();
+    };
+    this.scheduleFormatUpdate = (src) => {
+      const elements = this.formatElements.get(src);
+      this.formatElements.delete(src);
+      if (!this.host || document.hidden || !elements) return;
+      for (const element of elements) this.markTarget(element);
+      this.updateLater();
     };
   }
 
   readTargets(element) {
     const posterVisible = element.paused !== false && !(element.currentTime > 0)
       && !element.played?.length && !this.playedMedia.has(element);
-    return this.getTargets(element, posterVisible);
+    return this.getTargets(element, posterVisible, (src) => {
+      if (!this.formatElements.has(src)) this.formatElements.set(src, new Set());
+      this.formatElements.get(src).add(element);
+    });
   }
 
-  setCheckboxSize(value) {
+  setCheckboxSize(value, { immediate = false } = {}) {
     this.checkboxSize = normalizeCheckboxSize(value);
     this.scheduleRefresh();
+    if (immediate) this.refreshLater.flush();
+  }
+
+  clearPendingTargets() {
+    this.updateLater.cancel();
+    this.pendingTargets.clear();
+    this.pendingContainers.clear();
+    this.needsFullScan = false;
+    this.needsPrune = false;
+  }
+
+  markTarget(element, includeDescendants = false) {
+    if (!element?.localName || this.isDownloaderUi(element)) return;
+    if (includeDescendants || !this.pendingTargets.has(element)) {
+      this.pendingTargets.set(element, includeDescendants);
+    }
+  }
+
+  updatePendingTargets() {
+    if (!this.host || document.hidden) return;
+    if (this.needsFullScan && !this.fullScan) {
+      this.rescan();
+      return;
+    }
+    if (this.localScan || (!this.pendingTargets.size && !this.pendingContainers.size && !this.needsPrune)) return;
+    this.localScan = this.scanChangedElements(this.pendingTargets, this.pendingContainers);
+    this.pendingTargets = new Map();
+    this.pendingContainers = new Set();
+    if (this.scanTimer === null) this.scanSlice();
+  }
+
+  *scanRoots(roots) {
+    for (const root of roots) {
+      for (const element of root.querySelectorAll('*')) {
+        yield element;
+        const nested = this.getNestedRoot(element);
+        if (nested && element.isConnected && !this.isDownloaderUi(element)) roots.add(nested);
+      }
+    }
+    return [...roots];
+  }
+
+  *scanChangedElements(changed, containers) {
+    const seen = new Set();
+    for (const container of containers) {
+      if (!container.isConnected) continue;
+      for (const image of container.querySelectorAll(CONTAINER_IMAGES)) {
+        if (!seen.has(image)) yield image;
+        seen.add(image);
+      }
+    }
+    for (const [element, includeDescendants] of changed) {
+      if (!seen.has(element)) yield element;
+      seen.add(element);
+      if (!includeDescendants || !element.isConnected) continue;
+      for (const descendant of element.querySelectorAll('*')) {
+        if (!seen.has(descendant)) yield descendant;
+        seen.add(descendant);
+      }
+    }
+  }
+
+  scanSlice() {
+    if (!this.host || document.hidden) return;
+    const deadline = performance.now() + SCAN_SLICE_MS;
+    const viewport = getViewport();
+    let refresh = false;
+    let finished = false;
+    for (let count = 0; count < SCAN_SLICE_LIMIT && (count === 0 || performance.now() < deadline); count++) {
+      const local = Boolean(this.localScan);
+      const scan = this.localScan ?? this.fullScan;
+      if (!scan) break;
+      const { value, done } = scan.next();
+      if (done) {
+        if (local) {
+          this.localScan = null;
+          if (this.needsPrune) {
+            this.pruneTargets();
+            this.needsPrune = false;
+          }
+          if (this.pendingTargets.size || this.pendingContainers.size) this.updateLater();
+        } else {
+          this.fullScan = null;
+          this.observeRoots(value);
+          this.pruneTargets();
+          this.rescanTimer = window.setInterval(this.rescan, RESCAN_INTERVAL);
+          if (this.needsFullScan) this.updateLater();
+        }
+        finished = true;
+        continue;
+      }
+      const element = value;
+      if (!element.isConnected || this.isDownloaderUi(element)) {
+        this.removeTargets(element);
+        continue;
+      }
+      this.updateTargets(element);
+      if (this.targets.has(element)) {
+        const visible = isInViewport(element, element.getBoundingClientRect(), viewport);
+        refresh ||= visible && !this.visibleImages.has(element);
+        this.setInViewport(element, visible);
+      }
+    }
+    if (finished) {
+      this.refreshLater.cancel();
+      this.queueRefresh();
+    } else if (refresh) {
+      this.scheduleRefresh();
+    }
+    if (this.localScan || this.fullScan) {
+      this.scanTimer = window.setTimeout(() => {
+        this.scanTimer = null;
+        this.scanSlice();
+      }, SCAN_YIELD_MS);
+    }
+  }
+
+  stopScanning() {
+    window.clearTimeout(this.scanTimer);
+    window.clearInterval(this.rescanTimer);
+    this.scanTimer = null;
+    this.rescanTimer = null;
+    this.localScan = null;
+    this.fullScan = null;
+  }
+
+  pruneTargets() {
+    for (const element of this.targets.keys()) {
+      const root = element.getRootNode?.() ?? element.ownerDocument;
+      if (!element.isConnected || (!this.fullScan && !this.observedRoots.has(root))) this.removeTargets(element);
+    }
+  }
+
+  updateTargets(element) {
+    const targets = this.readTargets(element);
+    if (!targets.size) {
+      this.removeTargets(element);
+      return;
+    }
+    this.targets.set(element, targets);
+    if ([...targets.values()].some(({ pseudo }) => pseudo)) this.positionedImages.add(element);
+    else this.positionedImages.delete(element);
+    this.observeImage(element);
+  }
+
+  removeTargets(element) {
+    this.targets.delete(element);
+    this.positionedImages.delete(element);
+    this.unobserveImage(element);
+  }
+
+  handleMutations(mutations) {
+    if (!this.host || document.hidden) return;
+    let update = false;
+    let refresh = false;
+    for (const { target, addedNodes, removedNodes, type, attributeName } of mutations) {
+      const element = target.nodeType === 3 ? target.parentElement : target;
+      if (this.isDownloaderUi(element)) {
+        if (type === 'attributes' && DOWNLOADER_CONTROL_IDS.has(element.id)) refresh = true;
+        continue;
+      }
+      if (!element) continue;
+      if (STYLESHEET_ELEMENTS.has(element.localName)) {
+        this.needsFullScan = update = true;
+        continue;
+      }
+      if (type === 'childList') {
+        const added = [...addedNodes].filter((node) => node.localName && !this.isDownloaderUi(node));
+        const removed = [...removedNodes].filter((node) => node.localName && !this.isDownloaderUi(node));
+        if (!added.length && !removed.length) {
+          refresh ||= [...addedNodes, ...removedNodes].some((node) => node.nodeType === 3);
+          continue;
+        }
+        if (removed.length) this.needsPrune = true;
+        for (const node of added) this.markTarget(node, true);
+        if ([...added, ...removed].some((node) => STYLESHEET_ELEMENTS.has(node.localName))) {
+          this.needsFullScan = true;
+        }
+        const container = element.closest?.(SOURCE_CONTAINERS);
+        if (container) this.pendingContainers.add(container);
+      } else if (type === 'attributes') {
+        if (element.localName === 'source' && element.parentElement?.localName === 'picture') {
+          this.pendingContainers.add(element.parentElement);
+        }
+        if ((element.localName === 'a' && ['href', 'type'].includes(attributeName))
+          || ['data-original', 'data-src-hq'].includes(attributeName)) {
+          this.pendingContainers.add(element);
+        }
+      } else {
+        refresh = true;
+        continue;
+      }
+      this.markTarget(element);
+      update = true;
+    }
+    if (refresh) this.scheduleRefresh();
+    if (update) this.updateLater();
   }
 
   observeRoots(roots) {
@@ -434,25 +686,7 @@ export class PageImageSelector {
       }
       this.scheduleRefresh();
     });
-    this.mutationObserver = new MutationObserver((mutations) => {
-      let rescan = false;
-      let refresh = false;
-      for (const { target, addedNodes, removedNodes, type } of mutations) {
-        const element = target.nodeType === 3 ? target.parentElement : target;
-        if (this.isDownloaderUi(element)) {
-          if (type === 'attributes' && DOWNLOADER_CONTROL_IDS.has(element.id)) refresh = true;
-          continue;
-        }
-        if (type === 'childList') {
-          const changed = [...addedNodes, ...removedNodes];
-          if (changed.length && changed.every((node) => this.isDownloaderUi(node))) continue;
-        }
-        refresh = true;
-        rescan = true;
-      }
-      if (refresh) this.scheduleRefresh();
-      if (rescan) this.scheduleRescan();
-    });
+    this.mutationObserver = new MutationObserver((mutations) => this.handleMutations(mutations));
 
     this.listeners = new AbortController();
     const options = { capture: true, passive: true, signal: this.listeners.signal };
@@ -474,10 +708,19 @@ export class PageImageSelector {
       }
       if (event.type === 'play') this.playedMedia.add(target);
       if (event.type === 'emptied') this.playedMedia.delete(target);
-      if (SOURCE_EVENTS.includes(event.type)) this.scheduleRescan();
-      this.scheduleRefresh();
+      if (['loadeddata', 'play', 'seeked', 'emptied'].includes(event.type)
+        && !target.getAttribute?.('poster')) return;
+      if (SOURCE_EVENTS.includes(event.type) && target.localName && !document.hidden) {
+        if (STYLESHEET_ELEMENTS.has(target.localName) || ['frame', 'iframe'].includes(target.localName)) {
+          this.scheduleRescan();
+        } else {
+          this.markTarget(target);
+          this.updateLater();
+        }
+      } else {
+        this.scheduleRefresh();
+      }
     };
-    this.rescanTimer = window.setInterval(this.rescan, RESCAN_INTERVAL);
     this.rescan();
   }
 
@@ -491,21 +734,22 @@ export class PageImageSelector {
     for (const controller of this.observedRoots.values()) controller.abort();
     this.observedRoots.clear();
     if (this.frame !== null) window.cancelAnimationFrame(this.frame);
-    window.clearInterval(this.rescanTimer);
-    window.clearTimeout(this.pendingRescan);
+    this.stopScanning();
+    this.clearPendingTargets();
+    this.refreshLater.cancel();
 
     this.host.remove();
     this.host = null;
     this.root = null;
     this.frame = null;
-    this.rescanTimer = null;
-    this.pendingRescan = null;
-    this.recheckVisibility = false;
+    this.placementWork = null;
+    this.refreshRequested = false;
     this.observedImages.clear();
     this.visibleImages.clear();
     this.controls.clear();
     this.targets.clear();
     this.positionedImages.clear();
+    this.formatElements.clear();
     this.playedMedia = new WeakSet();
   }
 
@@ -558,44 +802,59 @@ export class PageImageSelector {
     }
   }
 
-  refresh() {
+  queuePlacementFrame() {
+    if (this.frame !== null) return;
+    this.frame = window.requestAnimationFrame(() => {
+      this.frame = null;
+      if (!this.host || document.hidden) return;
+      if (!this.placementWork) {
+        this.placementWork = this.collectPlacements();
+        this.refreshRequested = false;
+      }
+      const deadline = performance.now() + PLACEMENT_SLICE_MS;
+      do {
+        const { done, value } = this.placementWork.next();
+        if (done) {
+          this.placementWork = null;
+          this.applyPlacements(value);
+          break;
+        }
+      } while (performance.now() < deadline);
+      if (this.placementWork || this.refreshRequested) this.queuePlacementFrame();
+    });
+  }
+
+  *collectPlacements() {
     this.syncHost();
-    const visualViewport = window.visualViewport;
-    const root = document.documentElement;
-    const left = visualViewport?.offsetLeft ?? 0;
-    const top = visualViewport?.offsetTop ?? 0;
-    const viewport = {
-      left,
-      top,
-      right: left + (visualViewport?.width ?? root.clientWidth),
-      bottom: top + (visualViewport?.height ?? root.clientHeight),
-    };
-    const recheckVisibility = this.recheckVisibility;
-    this.recheckVisibility = false;
+    const viewport = getViewport();
     const clipCache = new Map();
+    const ancestorCache = new Map();
+    const transparentHits = new Map();
     const placements = new Map();
     const occupied = [];
     for (const id of DOWNLOADER_CONTROL_IDS) {
       const box = document.getElementById(id)?.getBoundingClientRect();
       if (box && hasArea(box)) occupied.push(box);
     }
-    const candidates = recheckVisibility ? this.observedImages : new Set([...this.visibleImages, ...this.positionedImages]);
+    const candidates = new Set([...this.visibleImages, ...this.positionedImages]);
     for (const image of candidates) {
+      yield;
       if (!image.isConnected) continue;
       const elementBounds = image.getBoundingClientRect();
-      const inViewport = elementBounds && hasArea(intersectBounds(projectBounds(elementBounds, image.ownerDocument), viewport));
-      if (recheckVisibility) this.setInViewport(image, inViewport);
+      const inViewport = isInViewport(image, elementBounds, viewport);
       const targets = this.targets.get(image);
-      if ((!inViewport && !this.positionedImages.has(image)) || !targets || !isVisible(image)) continue;
+      if ((!inViewport && !this.positionedImages.has(image)) || !targets || !isVisible(image, ancestorCache)) continue;
       const alt = (image.alt || image.getAttribute('aria-label') || image.title)?.trim();
       const name = alt ? `选择图片：${alt}` : '选择图片';
       const slots = new Map();
       for (const [slot, target] of targets) {
-        const imageBounds = getTargetBounds(image, target, this.getDimensions);
+        const imageBounds = getTargetBounds(image, target, this.getDimensions, elementBounds);
         if (!hasArea(imageBounds)) continue;
-        const bounds = clipImageBounds(image, intersectBounds(imageBounds, viewport), clipCache);
+        const visibleBounds = intersectBounds(imageBounds, viewport);
+        if (!hasArea(visibleBounds)) continue;
+        const bounds = clipImageBounds(image, visibleBounds, clipCache);
         if (!hasArea(bounds)) continue;
-        const hitsImage = createImageHitTest(image, this.host, target.pseudo);
+        const hitsImage = createImageHitTest(image, this.host, target.pseudo, transparentHits);
         const position = getCheckboxPosition(bounds, viewport, this.checkboxSize, hitsImage, occupied);
         if (!position) continue;
         if (!position.overflow) {
@@ -607,11 +866,14 @@ export class PageImageSelector {
       }
       if (slots.size) placements.set(image, slots);
     }
+    return placements;
+  }
 
+  applyPlacements(placements) {
     for (const [image, controls] of this.controls) {
       const slots = placements.get(image);
       for (const [slot, { label }] of controls) {
-        if (slots?.has(slot)) continue;
+        if (image.isConnected && slots?.has(slot) && this.targets.get(image)?.get(slot)?.src === slots.get(slot).src) continue;
         label.remove();
         controls.delete(slot);
       }
@@ -620,7 +882,9 @@ export class PageImageSelector {
 
     let hasOverflow = false;
     for (const [image, slots] of placements) {
+      if (!image.isConnected || !this.targets.has(image)) continue;
       for (const [slot, position] of slots) {
+        if (this.targets.get(image).get(slot)?.src !== position.src) continue;
         this.updateControl(image, slot, position);
         hasOverflow ||= Boolean(position.overflow);
       }
@@ -664,7 +928,8 @@ export class PageImageSelector {
       const current = image.isConnected ? this.readTargets(image).get(slot) : null;
       if (!current || current.src !== control.src) {
         this.syncControlSelection(control);
-        this.scheduleRescan();
+        this.markTarget(image);
+        this.updateLater();
         return;
       }
       this.onSelectionChange(current, input.checked);

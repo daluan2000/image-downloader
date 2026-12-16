@@ -1,3 +1,5 @@
+import { createRateLimiter } from '../runtime/rateLimit.js';
+
 /**
  * 为元素启用右下角缩放。
  * @param {object} options
@@ -26,16 +28,19 @@ export function enableResizable(options = {}) {
   }
 
   let isResizing = false;
+  let hasMoved = false;
   let startX = 0;
   let startY = 0;
   let startWidth = 0;
   let startHeight = 0;
 
   const onMouseDown = (event) => {
+    if (isResizing) return;
     event.preventDefault();
     event.stopPropagation();
 
     isResizing = true;
+    hasMoved = false;
     startX = event.clientX;
     startY = event.clientY;
     startWidth = target.offsetWidth;
@@ -46,9 +51,7 @@ export function enableResizable(options = {}) {
     onResizeStart?.(event);
   };
 
-  const onMouseMove = (event) => {
-    if (!isResizing) return;
-
+  const updateSize = createRateLimiter((event) => {
     const dx = event.clientX - startX;
     const dy = event.clientY - startY;
 
@@ -58,11 +61,19 @@ export function enableResizable(options = {}) {
     target.style.width = `${width}px`;
     target.style.height = `${height}px`;
     onResize?.(event, { width, height });
+  }, { wait: 16, maxWait: 16 });
+
+  const onMouseMove = (event) => {
+    if (!isResizing) return;
+    hasMoved = true;
+    updateSize(event);
   };
 
   const onMouseUp = (event) => {
     if (!isResizing) return;
 
+    if (hasMoved || event.clientX !== startX || event.clientY !== startY) updateSize(event);
+    updateSize.flush();
     isResizing = false;
     document.body.style.userSelect = '';
     document.body.style.cursor = '';
@@ -74,6 +85,7 @@ export function enableResizable(options = {}) {
   document.addEventListener('mouseup', onMouseUp);
 
   return () => {
+    updateSize.cancel();
     handle.removeEventListener('mousedown', onMouseDown);
     document.removeEventListener('mousemove', onMouseMove);
     document.removeEventListener('mouseup', onMouseUp);

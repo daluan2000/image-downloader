@@ -1,3 +1,5 @@
+import { createRateLimiter } from '../runtime/rateLimit.js';
+
 /**
  * 通用拖拽工具
  * 支持点击/拖拽区分、视口边界限制和拖拽生命周期回调
@@ -64,6 +66,7 @@ export function enableDraggable(options) {
   };
 
   const pointerDownHandler = (e) => {
+    if (pointerId !== null) return;
     if (e.pointerType === 'mouse' && e.button !== 0) {
       return;
     }
@@ -78,6 +81,7 @@ export function enableDraggable(options) {
     startLeft = rect.left;
     startTop = rect.top;
     moved = false;
+    suppressClick = false;
     pointerId = e.pointerId;
 
     target.style.left = `${startLeft}px`;
@@ -106,25 +110,9 @@ export function enableDraggable(options) {
     e.preventDefault();
   };
 
-  const pointerMoveHandler = (e) => {
-    if (e.pointerId !== pointerId) {
-      return;
-    }
-
-    const deltaX = e.clientX - startX;
-    const deltaY = e.clientY - startY;
-
-    if (!moved && Math.hypot(deltaX, deltaY) >= dragThreshold) {
-      moved = true;
-      suppressClick = true;
-    }
-
-    if (!moved) {
-      return;
-    }
-
-    let nextLeft = startLeft + deltaX;
-    let nextTop = startTop + deltaY;
+  const updatePosition = createRateLimiter((event) => {
+    let nextLeft = startLeft + event.clientX - startX;
+    let nextTop = startTop + event.clientY - startY;
 
     if (clampToViewport) {
       const maxLeft = Math.max(0, window.innerWidth - target.offsetWidth);
@@ -136,9 +124,16 @@ export function enableDraggable(options) {
     target.style.left = `${nextLeft}px`;
     target.style.top = `${nextTop}px`;
 
-    if (typeof onDrag === 'function') {
-      onDrag(e);
+    if (typeof onDrag === 'function') onDrag(event);
+  }, { wait: 16, maxWait: 16 });
+
+  const pointerMoveHandler = (e) => {
+    if (e.pointerId !== pointerId) return;
+    if (!moved && Math.hypot(e.clientX - startX, e.clientY - startY) >= dragThreshold) {
+      moved = true;
+      suppressClick = true;
     }
+    if (moved) updatePosition(e);
   };
 
   const stopDragging = (e) => {
@@ -146,6 +141,8 @@ export function enableDraggable(options) {
       return;
     }
 
+    if (e.type === 'pointerup') pointerMoveHandler(e);
+    updatePosition.flush();
     if (handle.hasPointerCapture(pointerId)) {
       handle.releasePointerCapture(pointerId);
     }
@@ -173,6 +170,7 @@ export function enableDraggable(options) {
   handle.addEventListener('pointercancel', stopDragging);
 
   return () => {
+    updatePosition.cancel();
     handle.removeEventListener('click', clickHandler);
     handle.removeEventListener('pointerdown', pointerDownHandler);
     handle.removeEventListener('pointermove', pointerMoveHandler);

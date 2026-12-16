@@ -45,7 +45,7 @@ export class ImageFormatResolver {
     this.active = 0;
   }
 
-  canSelect(src, mime, probe = false) {
+  canSelect(src, mime, probe = false, onPending) {
     if (!src || this.results.get(src) === true) return false;
     const known = knownSvgFormat(src, mime);
     if (known !== undefined) return !known;
@@ -55,7 +55,9 @@ export class ImageFormatResolver {
       this.queue.push(src);
       this.pump();
     }
-    return this.results.get(src) === false;
+    if (this.results.get(src) === false) return true;
+    onPending?.(src);
+    return false;
   }
 
   pump() {
